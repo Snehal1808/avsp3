@@ -1,0 +1,13 @@
+streamlit
+numpy
+pandas
+scipy
+scikit-learn==1.6.1
+xgboost
+plotly
+matplotlib
+joblib
+fastapi
+uvicorn[standard]
+pydantic
+shap

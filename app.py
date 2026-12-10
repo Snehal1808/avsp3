@@ -1,0 +1,371 @@
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+from sklearn.ensemble import IsolationForest
+
+from preprocessing import SENSOR_COLUMNS, load_telemetry, make_engine_predictions, engineer_features
+from backend.storage import init_db, save_observation, load_history, load_alerts
+
+ROOT = Path(__file__).resolve().parent
+MODEL_PATH = ROOT / "models" / "fd004_rul_model.joblib"
+REPORT_PATH = ROOT / "training_report.json"
+SAMPLE_PREDICTIONS_PATH = ROOT / "fd004_test_predictions.csv"
+
+st.set_page_config(page_title="AeroSense | Engine Health", page_icon="✈️", layout="wide")
+init_db()
+
+st.markdown("""
+<style>
+.stApp {background:#0b1220;color:#e8eef8}
+[data-testid="stSidebar"] {background:#101b2d}
+[data-testid="stMetric"] {background:#142238;border:1px solid #263b59;padding:14px;border-radius:12px}
+.hero {padding:20px 24px;border-radius:15px;background:linear-gradient(115deg,#132b48,#17243b 60%,#23334a);border:1px solid #2a4566;margin-bottom:16px}
+.hero h1 {margin:0;color:#f5f8ff}.hero p {color:#b6c8df;margin:6px 0 0}
+.note {color:#9fb1c9;font-size:.86rem}
+</style>
+""", unsafe_allow_html=True)
+
+@st.cache_resource
+def load_model():
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(f"Model artifact not found: {MODEL_PATH}")
+    return joblib.load(MODEL_PATH)
+
+@st.cache_data
+def load_report():
+    if REPORT_PATH.exists():
+        return json.loads(REPORT_PATH.read_text(encoding="utf-8"))
+    return {}
+
+def health_label(rul):
+    if float(rul) <= 20: return "Critical"
+    if float(rul) <= 50: return "Warning"
+    return "Healthy"
+
+def add_health(df):
+    out = df.copy()
+    out["health_status"] = out["predicted_RUL"].apply(health_label)
+    return out
+
+def get_artifact():
+    try:
+        artifact = load_model()
+        if not isinstance(artifact, dict) or "model" not in artifact or "feature_cols" not in artifact:
+            st.error("The saved model artifact must contain 'model' and 'feature_cols'.")
+            st.stop()
+        return artifact
+    except Exception as exc:
+        st.error(f"Unable to load model: {exc}")
+        st.info("Check models/fd004_rul_model.joblib and use compatible scikit-learn/XGBoost versions.")
+        st.stop()
+
+def predict_raw(raw, artifact):
+    predictions, featured = make_engine_predictions(raw, artifact)
+    return add_health(predictions), featured
+
+def fit_anomaly_model(featured):
+    # Unsupervised detector trained on the telemetry currently supplied by the user.
+    # This is a demonstration baseline, not a certified fault classifier.
+    cols = [c for c in featured.columns if c.startswith("sensor_") and
+            (c.endswith("_roll_mean") or c.endswith("_roll_std") or c.endswith("_diff"))]
+    X = featured[cols].replace([np.inf, -np.inf], np.nan).fillna(0)
+    if len(X) < 20:
+        raise ValueError("At least 20 telemetry rows are required for anomaly detection.")
+    detector = IsolationForest(n_estimators=150, contamination=0.03, random_state=42)
+    labels = detector.fit_predict(X)
+    scores = -detector.score_samples(X)
+    result = featured[["engine_id", "cycle"] + SENSOR_COLUMNS].copy()
+    result["anomaly"] = labels == -1
+    result["anomaly_score"] = scores
+    return result, detector, cols
+
+def show_model_explanation(artifact):
+    st.subheader("Model explainability")
+    model = artifact["model"]
+    feature_cols = artifact["feature_cols"]
+    if hasattr(model, "feature_importances_"):
+        imp = pd.DataFrame({"feature": feature_cols, "importance": model.feature_importances_})
+        imp = imp.sort_values("importance", ascending=False).head(20)
+        fig = px.bar(imp.sort_values("importance"), x="importance", y="feature", orientation="h",
+                     title="Top XGBoost feature importance")
+        fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption("Global feature importance describes model reliance; it is not a causal explanation.")
+    featured = st.session_state.get("featured_data")
+    if featured is None:
+        st.info("Upload raw telemetry first to enable a local explanation for an individual engine.")
+        return
+    try:
+        import shap
+        engine_ids = sorted(featured.engine_id.unique().tolist())
+        selected_engine = st.selectbox("Engine for local explanation", engine_ids, key="shap_engine")
+        engine_rows = featured[featured.engine_id == selected_engine].sort_values("cycle")
+        row = engine_rows.iloc[[-1]][feature_cols]
+        if st.button("Calculate SHAP explanation", type="primary"):
+            with st.spinner("Calculating SHAP values..."):
+                explainer = shap.TreeExplainer(model)
+                values = explainer.shap_values(row)
+                values = np.asarray(values).reshape(-1)
+                explanation = pd.DataFrame({"feature": feature_cols, "shap_value": values})
+                explanation["magnitude"] = explanation.shap_value.abs()
+                explanation = explanation.nlargest(20, "magnitude").sort_values("shap_value")
+                fig = px.bar(explanation, x="shap_value", y="feature", orientation="h",
+                             color="shap_value", color_continuous_midpoint=0,
+                             title=f"SHAP contribution for Engine {selected_engine} · latest cycle")
+                fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+                st.plotly_chart(fig, use_container_width=True)
+                st.caption("Positive/negative SHAP values indicate how features move the model output relative to its expected value. This is model attribution, not a confirmed physical fault cause.")
+    except ImportError:
+        st.warning("SHAP is not installed. Add 'shap' to requirements.txt and redeploy to enable local explanations.")
+    except Exception as exc:
+        st.error(f"SHAP explanation could not be calculated for this model artifact: {exc}")
+
+def page_live(artifact):
+    st.subheader("Live telemetry replay")
+    st.warning("DEMO MODE: this replays recorded NASA C-MAPSS telemetry. It is not a live feed from a real aircraft.")
+    raw = st.session_state.get("raw_telemetry")
+    if raw is None:
+        st.info("First upload a raw FD004 TXT/CSV file under Data Upload & Prediction. Then return here to replay it.")
+        return
+    engines = sorted(raw.engine_id.unique().tolist())
+    engine_id = st.selectbox("Engine to replay", engines, key="live_engine")
+    engine_raw = raw[raw.engine_id == engine_id].sort_values("cycle").reset_index(drop=True)
+    max_rows = len(engine_raw)
+    if max_rows < 6:
+        st.warning("This engine has too few cycles for a meaningful rolling-window replay.")
+        return
+    if "live_cycle_index" not in st.session_state or st.session_state.get("live_engine_active") != engine_id:
+        st.session_state.live_cycle_index = min(5, max_rows)
+        st.session_state.live_engine_active = engine_id
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Available cycles", max_rows)
+    c2.metric("Current replay cycle", int(st.session_state.live_cycle_index))
+    c3.metric("Replay engine", int(engine_id))
+    interval = st.slider("Replay speed (seconds per update)", 1, 10, 2)
+    auto = st.toggle("Auto-play telemetry", value=False)
+    a, b = st.columns(2)
+    if a.button("Advance one cycle", type="primary"):
+        st.session_state.live_cycle_index = min(max_rows, st.session_state.live_cycle_index + 1)
+    if b.button("Reset replay"):
+        st.session_state.live_cycle_index = min(5, max_rows)
+
+    @st.fragment(run_every=interval if auto else None)
+    def live_panel():
+        if auto and st.session_state.live_cycle_index < max_rows:
+            st.session_state.live_cycle_index = min(max_rows, st.session_state.live_cycle_index + 1)
+        upto = engine_raw.iloc[:int(st.session_state.live_cycle_index)].copy()
+        pred, featured = predict_raw(upto, artifact)
+        row = pred.iloc[0]
+        x, y, z = st.columns(3)
+        x.metric("Predicted RUL", f"{row.predicted_RUL:.1f} cycles")
+        y.metric("Health band", row.health_status)
+        z.metric("Last observed cycle", int(row.last_cycle))
+        latest = upto.iloc[-1]
+        sensor = st.selectbox("Sensor trend", SENSOR_COLUMNS, key="live_sensor")
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=upto.cycle, y=upto[sensor], mode="lines+markers", name=sensor))
+        fig.update_layout(template="plotly_dark", title=f"{sensor} · Engine {engine_id}", xaxis_title="Cycle",
+                          yaxis_title="Sensor value", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+        st.plotly_chart(fig, use_container_width=True)
+        # Avoid duplicate database writes on timed fragment refreshes: write only when cycle changes.
+        key = f"saved_live_cycle_{engine_id}"
+        if st.session_state.get(key) != int(row.last_cycle):
+            save_observation(int(engine_id), int(row.last_cycle), float(row.predicted_RUL),
+                             str(row.health_status), {sensor: float(latest[sensor])})
+            st.session_state[key] = int(row.last_cycle)
+        if auto and st.session_state.live_cycle_index >= max_rows:
+            st.success("Replay reached the final recorded cycle.")
+        st.caption("Auto-play advances through recorded NASA telemetry. Each new cycle is saved to local SQLite history.")
+    live_panel()
+
+def main():
+    st.sidebar.markdown("## ✈️ AeroSense")
+    st.sidebar.caption("Aircraft Engine Predictive Maintenance")
+    pages = ["Fleet Overview", "Engine Diagnostics", "Sensor Monitoring", "Model Performance",
+             "Data Upload & Prediction", "Live Telemetry Replay", "Anomaly Detection",
+             "Explainability", "Prediction History", "Alerts"]
+    page = st.sidebar.radio("Navigation", pages)
+    st.sidebar.divider()
+    st.sidebar.markdown("**Dataset**")
+    st.sidebar.caption("NASA C-MAPSS · FD004")
+    st.sidebar.caption("XGBoost · RUL regression · engineered sensor features")
+    st.sidebar.caption("Live mode: recorded telemetry replay")
+    st.markdown('<div class="hero"><h1>AeroSense Engine Health Monitoring</h1><p>Predictive maintenance · RUL estimation · Anomaly monitoring · NASA C-MAPSS FD004</p></div>', unsafe_allow_html=True)
+
+    # Avoid loading the large model until a prediction-related page needs it.
+    artifact = None
+    if page not in ["Fleet Overview", "Model Performance", "Prediction History", "Alerts"]:
+        artifact = get_artifact()
+
+    if "raw_telemetry" not in st.session_state: st.session_state.raw_telemetry = None
+    if "predictions" not in st.session_state: st.session_state.predictions = None
+    if "featured_data" not in st.session_state: st.session_state.featured_data = None
+    if "source_name" not in st.session_state: st.session_state.source_name = "No file uploaded"
+
+    if page == "Data Upload & Prediction":
+        st.subheader("Upload engine telemetry")
+        st.write("Upload the 26-column NASA C-MAPSS raw TXT or CSV telemetry file.")
+        uploaded = st.file_uploader("Choose telemetry", type=["txt", "csv"])
+        if uploaded and st.button("Run RUL predictions", type="primary"):
+            try:
+                with st.spinner("Engineering features and predicting RUL..."):
+                    raw = load_telemetry(uploaded)
+                    predictions, featured = predict_raw(raw, artifact)
+                    st.session_state.raw_telemetry = raw
+                    st.session_state.predictions = predictions
+                    st.session_state.featured_data = featured
+                    st.session_state.source_name = uploaded.name
+                st.success(f"Predictions generated for {len(predictions)} engines.")
+            except Exception as exc:
+                st.error(f"Prediction failed: {exc}")
+        if st.session_state.predictions is not None:
+            st.dataframe(st.session_state.predictions, use_container_width=True, hide_index=True)
+            st.download_button("Download predictions CSV", st.session_state.predictions.to_csv(index=False),
+                               "aerosense_predictions.csv", "text/csv")
+        return
+
+    if page == "Live Telemetry Replay":
+        page_live(artifact)
+        return
+
+    if page == "Anomaly Detection":
+        st.subheader("Unsupervised sensor anomaly detection")
+        featured = st.session_state.featured_data
+        if featured is None:
+            st.info("Upload raw telemetry first. The bundled final RUL CSV does not contain cycle-level sensor readings.")
+            return
+        if st.button("Run Isolation Forest", type="primary"):
+            try:
+                anomalies, detector, cols = fit_anomaly_model(featured)
+                st.session_state.anomalies = anomalies
+                st.session_state.anomaly_features = cols
+            except Exception as exc:
+                st.error(str(exc))
+        anomalies = st.session_state.get("anomalies")
+        if anomalies is not None:
+            count = int(anomalies.anomaly.sum())
+            a, b = st.columns(2)
+            a.metric("Flagged observations", f"{count:,}")
+            b.metric("Flagged proportion", f"{count / len(anomalies):.1%}")
+            st.dataframe(anomalies[anomalies.anomaly].sort_values("anomaly_score", ascending=False).head(100),
+                         use_container_width=True, hide_index=True)
+            fig = px.scatter(anomalies, x="cycle", y="anomaly_score", color="anomaly",
+                             facet_col="engine_id", facet_col_wrap=3, title="Anomaly scores by engine and cycle")
+            fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+            st.plotly_chart(fig, use_container_width=True)
+            st.caption("Isolation Forest is fitted to the uploaded dataset. Flags are unsupervised outliers, not confirmed component failures.")
+        return
+
+    if page == "Explainability":
+        show_model_explanation(artifact)
+        return
+
+    if page == "Prediction History":
+        st.subheader("Prediction history")
+        history = load_history(500)
+        if history.empty: st.info("No live replay or API prediction snapshots have been saved yet.")
+        else:
+            st.dataframe(history, use_container_width=True, hide_index=True)
+            fig = px.line(history, x="created_at", y="predicted_rul", color="engine_id",
+                          title="Recorded RUL prediction history")
+            fig.update_layout(template="plotly_dark")
+            st.plotly_chart(fig, use_container_width=True)
+            st.download_button("Download history CSV", history.to_csv(index=False), "aerosense_history.csv", "text/csv")
+        return
+
+    if page == "Alerts":
+        st.subheader("Maintenance alert history")
+        alerts = load_alerts(300)
+        if alerts.empty: st.success("No warning/critical snapshots recorded yet.")
+        else: st.dataframe(alerts, use_container_width=True, hide_index=True)
+        st.caption("Alert bands are illustrative thresholds (Critical ≤20 cycles; Warning ≤50 cycles), not approved maintenance limits.")
+        return
+
+    report = load_report()
+    if page == "Model Performance":
+        st.subheader("Model Performance")
+        metrics = report.get("validation_metrics", [])
+        if metrics:
+            df = pd.DataFrame(metrics)
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            fig = px.bar(df, x="Model", y="MAE", color="Model", title="Validation MAE comparison")
+            fig.update_layout(template="plotly_dark")
+            st.plotly_chart(fig, use_container_width=True)
+        else: st.warning("training_report.json is missing validation_metrics.")
+        st.caption("Validation performance is dataset-specific and does not establish operational aircraft performance.")
+        return
+
+    predictions = st.session_state.predictions
+    if predictions is None and SAMPLE_PREDICTIONS_PATH.exists():
+        demo = pd.read_csv(SAMPLE_PREDICTIONS_PATH)
+        if "last_cycle" not in demo and "cycle" in demo: demo = demo.rename(columns={"cycle":"last_cycle"})
+        predictions = add_health(demo)
+        st.session_state.predictions = predictions
+        st.session_state.source_name = "Bundled FD004 test predictions"
+    if predictions is None:
+        st.info("Upload raw telemetry to generate predictions.")
+        return
+    predictions = add_health(predictions)
+    if page == "Fleet Overview":
+        st.subheader("Fleet Overview")
+        st.caption(f"Current source: {st.session_state.source_name}")
+        c1,c2,c3,c4 = st.columns(4)
+        c1.metric("Engines monitored", f"{len(predictions):,}")
+        c2.metric("Average predicted RUL", f"{predictions.predicted_RUL.mean():.1f} cycles")
+        c3.metric("Critical engines", int((predictions.health_status=="Critical").sum()))
+        c4.metric("Warning engines", int((predictions.health_status=="Warning").sum()))
+        l,r = st.columns(2)
+        with l:
+            counts = predictions.health_status.value_counts().reindex(["Healthy","Warning","Critical"],fill_value=0).rename_axis("Status").reset_index(name="Engines")
+            fig=px.pie(counts,names="Status",values="Engines",hole=.6,color="Status",
+                       color_discrete_map={"Healthy":"#20b486","Warning":"#e9a23b","Critical":"#e45b65"})
+            fig.update_layout(template="plotly_dark")
+            st.plotly_chart(fig,use_container_width=True)
+        with r:
+            fig=px.histogram(predictions,x="predicted_RUL",nbins=24,title="Predicted RUL distribution")
+            fig.update_layout(template="plotly_dark")
+            st.plotly_chart(fig,use_container_width=True)
+        st.subheader("Engines requiring attention")
+        st.dataframe(predictions[predictions.health_status!="Healthy"].sort_values("predicted_RUL"),
+                     use_container_width=True,hide_index=True)
+    elif page == "Engine Diagnostics":
+        st.subheader("Engine Diagnostics")
+        if st.session_state.featured_data is None:
+            st.info("Upload raw telemetry to enable cycle-by-cycle diagnostics.")
+        else:
+            engine=int(st.selectbox("Engine",sorted(predictions.engine_id.unique())))
+            row=predictions[predictions.engine_id==engine].iloc[0]
+            a,b,c=st.columns(3); a.metric("Predicted RUL",f"{row.predicted_RUL:.1f}"); b.metric("Last cycle",int(row.last_cycle)); c.metric("Health",row.health_status)
+            sensor=st.selectbox("Sensor",SENSOR_COLUMNS)
+            data=st.session_state.featured_data.query("engine_id == @engine").sort_values("cycle")
+            fig=px.line(data,x="cycle",y=sensor,title=f"{sensor} · Engine {engine}")
+            fig.update_layout(template="plotly_dark")
+            st.plotly_chart(fig,use_container_width=True)
+    elif page == "Sensor Monitoring":
+        st.subheader("Sensor Monitoring")
+        if st.session_state.featured_data is None:
+            st.info("Upload raw telemetry to inspect sensor trends.")
+        else:
+            data=st.session_state.featured_data
+            engine=int(st.selectbox("Engine",sorted(data.engine_id.unique())))
+            sensor=st.selectbox("Sensor",SENSOR_COLUMNS)
+            ed=data[data.engine_id==engine].sort_values("cycle")
+            fig=go.Figure()
+            fig.add_trace(go.Scatter(x=ed.cycle,y=ed[sensor],name="Observed"))
+            fig.add_trace(go.Scatter(x=ed.cycle,y=ed[f"{sensor}_roll_mean"],name="5-cycle rolling mean"))
+            fig.update_layout(template="plotly_dark",title=f"{sensor} · Engine {engine}")
+            st.plotly_chart(fig,use_container_width=True)
+    st.download_button("Export current fleet predictions", predictions.to_csv(index=False),
+                       "fleet_rul_predictions.csv","text/csv")
+
+if __name__ == "__main__":
+    main()
