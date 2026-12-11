@@ -1,0 +1,29 @@
+{
+    "dataset": "NASA C-MAPSS FD004",
+    "task": "RUL Regression",
+    "selected_model": "XGBoost",
+    "RUL_cap": 125,
+    "number_of_engines": 249,
+    "training_rows": 61249,
+    "number_of_features": 88,
+    "validation_metrics": [
+        {
+            "Model": "XGBoost",
+            "MAE": 13.122435569763184,
+            "RMSE": 19.543444630549235,
+            "R2": 0.7714081406593323
+        },
+        {
+            "Model": "RandomForest",
+            "MAE": 13.190450302456501,
+            "RMSE": 19.782808937034897,
+            "R2": 0.7657743551913898
+        },
+        {
+            "Model": "HistGradientBoosting",
+            "MAE": 13.21694418955027,
+            "RMSE": 19.941297147167514,
+            "R2": 0.7620063662125618
+        }
+    ]
+}
