@@ -12,7 +12,12 @@ import plotly.graph_objects as go
 import streamlit as st
 from sklearn.ensemble import IsolationForest
 
-from preprocessing import SENSOR_COLUMNS, load_telemetry, make_engine_predictions, engineer_features
+from preprocessing import (
+    SENSOR_COLUMNS,
+    load_telemetry,
+    make_engine_predictions
+)
+
 from backend.storage import init_db, save_observation, load_history, load_alerts
 
 ROOT = Path(__file__).resolve().parent
