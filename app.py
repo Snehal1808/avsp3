@@ -97,18 +97,39 @@ def show_model_explanation(artifact):
     st.subheader("Model explainability")
     model = artifact["model"]
     feature_cols = artifact["feature_cols"]
-    if hasattr(model, "feature_importances_"):
-        imp = pd.DataFrame({"feature": feature_cols, "importance": model.feature_importances_})
+
+    # The saved estimator is a sklearn Pipeline. TreeExplainer must receive
+    # the final tree model and the transformed feature matrix, not the Pipeline.
+    is_pipeline = hasattr(model, "steps") and len(model.steps) > 0
+    tree_model = model.steps[-1][1] if is_pipeline else model
+    preprocessor = model[:-1] if is_pipeline and len(model.steps) > 1 else None
+
+    if hasattr(tree_model, "feature_importances_"):
+        importances = np.asarray(tree_model.feature_importances_).reshape(-1)
+        try:
+            names = (list(preprocessor.get_feature_names_out(feature_cols))
+                     if preprocessor is not None else list(feature_cols))
+        except Exception:
+            names = list(feature_cols) if len(feature_cols) == len(importances) else [
+                f"transformed_feature_{i}" for i in range(len(importances))
+            ]
+        if len(names) != len(importances):
+            names = [f"transformed_feature_{i}" for i in range(len(importances))]
+        imp = pd.DataFrame({"feature": names, "importance": importances})
         imp = imp.sort_values("importance", ascending=False).head(20)
         fig = px.bar(imp.sort_values("importance"), x="importance", y="feature", orientation="h",
                      title="Top XGBoost feature importance")
         fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
         st.plotly_chart(fig, use_container_width=True)
         st.caption("Global feature importance describes model reliance; it is not a causal explanation.")
+    else:
+        st.info("Global tree feature importance is unavailable for this estimator.")
+
     featured = st.session_state.get("featured_data")
     if featured is None:
         st.info("Upload raw telemetry first to enable a local explanation for an individual engine.")
         return
+
     try:
         import shap
         engine_ids = sorted(featured.engine_id.unique().tolist())
@@ -117,10 +138,28 @@ def show_model_explanation(artifact):
         row = engine_rows.iloc[[-1]][feature_cols]
         if st.button("Calculate SHAP explanation", type="primary"):
             with st.spinner("Calculating SHAP values..."):
-                explainer = shap.TreeExplainer(model)
-                values = explainer.shap_values(row)
-                values = np.asarray(values).reshape(-1)
-                explanation = pd.DataFrame({"feature": feature_cols, "shap_value": values})
+                model_input = preprocessor.transform(row) if preprocessor is not None else row
+                explainer = shap.TreeExplainer(tree_model)
+                shap_result = explainer.shap_values(model_input)
+                values = np.asarray(shap_result)
+                if values.ndim == 3:
+                    values = values[0, :, 0]
+                elif values.ndim == 2:
+                    values = values[0]
+                else:
+                    values = values.reshape(-1)
+
+                try:
+                    display_names = (list(preprocessor.get_feature_names_out(feature_cols))
+                                     if preprocessor is not None else list(feature_cols))
+                except Exception:
+                    display_names = list(feature_cols) if len(feature_cols) == len(values) else [
+                        f"transformed_feature_{i}" for i in range(len(values))
+                    ]
+                if len(display_names) != len(values):
+                    display_names = [f"transformed_feature_{i}" for i in range(len(values))]
+
+                explanation = pd.DataFrame({"feature": display_names, "shap_value": values})
                 explanation["magnitude"] = explanation.shap_value.abs()
                 explanation = explanation.nlargest(20, "magnitude").sort_values("shap_value")
                 fig = px.bar(explanation, x="shap_value", y="feature", orientation="h",
@@ -132,7 +171,7 @@ def show_model_explanation(artifact):
     except ImportError:
         st.warning("SHAP is not installed. Add 'shap' to requirements.txt and redeploy to enable local explanations.")
     except Exception as exc:
-        st.error(f"SHAP explanation could not be calculated for this model artifact: {exc}")
+        st.error(f"SHAP explanation could not be calculated: {exc}")
 
 def page_live(artifact):
     st.subheader("Live telemetry replay")
