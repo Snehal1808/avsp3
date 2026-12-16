@@ -11,7 +11,9 @@ prediction-history storage.
 > for maintenance or flight-safety decisions.
 
 ## Features
-- Fleet-level RUL and health-band overview.
+- Fleet-level RUL and health-band overview, defaulting to bundled demonstration predictions.
+- Hybrid dataset selector: switch between preloaded demo predictions and predictions generated from an uploaded telemetry file; reset to demo at any time.
+- Visible active data-source indicator to distinguish demonstration results from user-uploaded inference.
 - Upload and validation of 26-column NASA C-MAPSS TXT/CSV telemetry.
 - Per-engine final-cycle RUL predictions from the bundled model.
 - Cycle-by-cycle replay of uploaded historical telemetry.
@@ -32,9 +34,7 @@ Python 3.10+ is recommended.
     pip install -r requirements.txt
     streamlit run app.py
 
-Upload a raw NASA C-MAPSS FD004 telemetry file under Data Upload & Prediction.
-The bundled final-cycle prediction CSV can populate the overview, but
-cycle-level sensor diagnostics require raw telemetry.
+The dashboard opens in **Preloaded demo** mode using the bundled final-cycle FD004 prediction CSV. To run your own inference, open **Data Upload & Prediction**, upload a raw NASA C-MAPSS FD004 TXT/CSV file, and click **Run RUL predictions**. The dashboard then switches to **Uploaded dataset** mode. Use the sidebar dataset selector to switch between available sources, or choose **Reset to preloaded demo** to clear the uploaded session data and return to the bundled example. The bundled prediction CSV contains final-cycle results only; cycle-level sensor diagnostics, replay, anomaly scoring and local SHAP explanations require uploaded raw telemetry.
 
 ## Optional API
     uvicorn backend.api:app --host 0.0.0.0 --port 8000
