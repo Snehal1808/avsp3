@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import precision_recall_curve
+from sklearn.metrics import average_precision_score, precision_recall_curve
 
 from preprocessing import (
     RAW_COLUMNS, SENSOR_COLUMNS, validate_telemetry, engineer_features,
@@ -205,6 +205,11 @@ def run_fault_injection_benchmark(
         "random_state": int(random_state),
         "fault_type_metrics": type_metric_rows,
         "threshold_sweep": threshold_rows,
+        "positive_prevalence": float(truth.mean()),
+        "average_precision": {
+            detector: float(average_precision_score(truth, comparison[score_col].to_numpy(dtype=float)))
+            for detector, _, score_col in detector_columns
+        },
         "best_thresholds": best_thresholds,
         "threshold_warning": "Best thresholds are selected using the labelled synthetic evaluation set; they are optimistic diagnostics and must not be deployed without a separate calibration set.",
     }
