@@ -16,7 +16,8 @@ from sklearn.preprocessing import RobustScaler
 from preprocessing import (
     SENSOR_COLUMNS,
     load_telemetry,
-    make_engine_predictions
+    make_engine_predictions,
+    fit_condition_aware_anomaly_model
 )
 
 from backend.storage import init_db, save_observation, load_history, load_alerts
@@ -77,25 +78,6 @@ def get_artifact():
 def predict_raw(raw, artifact):
     predictions, featured = make_engine_predictions(raw, artifact)
     return add_health(predictions), featured
-
-def fit_anomaly_model(featured):
-    # Unsupervised detector trained on the telemetry currently supplied by the user.
-    # This is a demonstration baseline, not a certified fault classifier.
-    cols = [c for c in featured.columns if c.startswith("sensor_") and
-            (c.endswith("_roll_mean") or c.endswith("_roll_std") or c.endswith("_diff"))]
-    X = featured[cols].replace([np.inf, -np.inf], np.nan).fillna(0)
-    if len(X) < 20:
-        raise ValueError("At least 20 telemetry rows are required for anomaly detection.")
-    # Robust scaling reduces domination by sensors with larger numeric ranges.
-    scaler = RobustScaler()
-    X_scaled = scaler.fit_transform(X)
-    detector = IsolationForest(n_estimators=200, contamination=0.03, random_state=42)
-    labels = detector.fit_predict(X_scaled)
-    scores = -detector.score_samples(X_scaled)
-    result = featured[["engine_id", "cycle"] + SENSOR_COLUMNS].copy()
-    result["anomaly"] = labels == -1
-    result["anomaly_score"] = scores
-    return result, detector, cols
 
 def show_model_explanation(artifact):
     st.subheader("Model explainability")
@@ -323,9 +305,10 @@ def main():
 
         if st.button("Run Isolation Forest", type="primary"):
             try:
-                anomalies, detector, cols = fit_anomaly_model(featured)
+                anomalies, regime_metadata, cols = fit_condition_aware_anomaly_model(featured)
                 st.session_state.anomalies = anomalies
                 st.session_state.anomaly_features = cols
+                st.session_state.anomaly_regime_metadata = regime_metadata
                 st.session_state.anomaly_source_name = st.session_state.source_name
             except Exception as exc:
                 st.error(str(exc))
@@ -353,6 +336,29 @@ def main():
         )
         # Keep severity and percentile on the flagged-observation frame only.
         # Merging these columns back would create score_percentile_x/y duplicates.
+        regime_metadata = st.session_state.get("anomaly_regime_metadata", {})
+        st.markdown("#### Operating-condition regimes")
+        st.caption("Operating regimes are clusters inferred from the three engine operating settings. Each sufficiently large regime gets its own Isolation Forest; small regimes use the global fallback.")
+        regime_rows = anomalies.groupby("operating_regime").agg(
+            observations=("cycle", "size"),
+            flagged_observations=("anomaly", "sum")
+        ).reset_index()
+        regime_rows["flagged_rate"] = regime_rows["flagged_observations"] / regime_rows["observations"]
+        st.dataframe(
+            regime_rows.rename(columns={
+                "operating_regime": "Operating regime",
+                "observations": "Observations",
+                "flagged_observations": "Flagged observations",
+                "flagged_rate": "Flagged rate"
+            }).style.format({"Flagged rate": "{:.1%}"}),
+            use_container_width=True, hide_index=True
+        )
+        if regime_metadata.get("regimes"):
+            st.caption("Detector assignment: " + "; ".join(
+                f'{r["operating_regime"]}: {r["detector"]} ({r["observations"]:,} rows)'
+                for r in regime_metadata["regimes"]
+            ))
+
         # Fleet-level summary and optional RUL context for the final observation of each engine.
         fleet = anomalies.groupby("engine_id").agg(
             observations=("cycle", "size"),
@@ -397,7 +403,7 @@ def main():
         )
 
         st.markdown("#### Most anomalous observations")
-        display_cols = ["engine_id", "cycle", "anomaly_score", "severity", "score_percentile"] + SENSOR_COLUMNS
+        display_cols = ["engine_id", "cycle", "operating_regime", "anomaly_score", "severity", "score_percentile"] + SENSOR_COLUMNS
         st.dataframe(
             flagged.sort_values("anomaly_score", ascending=False)[display_cols].head(100),
             use_container_width=True, hide_index=True
@@ -472,7 +478,7 @@ def main():
                 yaxis_title="Isolation Forest anomaly score", legend_title="Flagged outlier"
             )
             st.plotly_chart(fig, use_container_width=True)
-        st.caption("Isolation Forest flags unusual observations relative to the uploaded dataset. It does not confirm component failures or establish maintenance instructions.")
+        st.caption("Condition-aware Isolation Forest compares sensor behaviour within similar operating-setting regimes. Scores and flags are exploratory, not calibrated failure probabilities or maintenance instructions.")
         return
 
     if page == "Explainability":
