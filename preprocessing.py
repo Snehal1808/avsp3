@@ -103,3 +103,88 @@ def make_engine_predictions(raw: pd.DataFrame, artifact: dict) -> tuple[pd.DataF
     final_rows["predicted_RUL"] = np.clip(pred, 0, cap)
     predictions = final_rows[["engine_id", "cycle", "predicted_RUL"]].rename(columns={"cycle": "last_cycle"})
     return predictions.sort_values("engine_id").reset_index(drop=True), featured
+
+
+def fit_condition_aware_anomaly_model(featured: pd.DataFrame, contamination: float = 0.03):
+    """Fit Isolation Forest models within operating regimes inferred from engine settings.
+
+    Regimes are discovered from the three C-MAPSS operating settings. A global
+    detector is used for small regimes to avoid fitting unstable local models.
+    Scores are relative anomaly scores, not calibrated failure probabilities.
+    """
+    from sklearn.cluster import KMeans
+    from sklearn.ensemble import IsolationForest
+    from sklearn.preprocessing import RobustScaler, StandardScaler
+
+    if not 0 < contamination < 0.5:
+        raise ValueError("contamination must be between 0 and 0.5.")
+    required = ["engine_id", "cycle"] + SETTING_COLUMNS
+    missing = [c for c in required if c not in featured.columns]
+    if missing:
+        raise ValueError("Missing operating-condition columns: " + ", ".join(missing))
+
+    feature_cols = [
+        c for c in featured.columns
+        if c.startswith("sensor_") and
+        (c.endswith("_roll_mean") or c.endswith("_roll_std") or c.endswith("_diff"))
+    ]
+    if not feature_cols:
+        raise ValueError("No engineered sensor features are available.")
+    X = featured[feature_cols].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    if len(X) < 20:
+        raise ValueError("At least 20 telemetry rows are required for anomaly detection.")
+
+    settings = featured[SETTING_COLUMNS].replace([np.inf, -np.inf], np.nan)
+    settings = settings.fillna(settings.median()).fillna(0.0)
+    settings_scaler = StandardScaler()
+    settings_scaled = settings_scaler.fit_transform(settings)
+    distinct = np.unique(np.round(settings_scaled, decimals=5), axis=0).shape[0]
+    n_regimes = max(1, min(6, distinct, len(featured) // 40))
+
+    if n_regimes == 1:
+        regime_ids = np.zeros(len(featured), dtype=int)
+    else:
+        regime_ids = KMeans(n_clusters=n_regimes, n_init=10, random_state=42).fit_predict(settings_scaled)
+
+    # Global fallback keeps small clusters usable without overfitting.
+    global_scaler = RobustScaler()
+    global_X = global_scaler.fit_transform(X)
+    global_detector = IsolationForest(
+        n_estimators=200, contamination=contamination, random_state=42
+    ).fit(global_X)
+
+    labels = np.zeros(len(featured), dtype=bool)
+    scores = np.zeros(len(featured), dtype=float)
+    model_details = []
+    for regime_id in sorted(np.unique(regime_ids)):
+        positions = np.flatnonzero(regime_ids == regime_id)
+        local_X = X.iloc[positions]
+        used_local_model = len(positions) >= 40
+        if used_local_model:
+            scaler = RobustScaler()
+            transformed = scaler.fit_transform(local_X)
+            detector = IsolationForest(
+                n_estimators=200, contamination=contamination, random_state=42
+            ).fit(transformed)
+            labels[positions] = detector.predict(transformed) == -1
+            scores[positions] = -detector.score_samples(transformed)
+        else:
+            labels[positions] = global_detector.predict(global_X[positions]) == -1
+            scores[positions] = -global_detector.score_samples(global_X[positions])
+        model_details.append({
+            "operating_regime": f"Regime {int(regime_id) + 1}",
+            "observations": int(len(positions)),
+            "detector": "regime-specific" if used_local_model else "global fallback",
+        })
+
+    result = featured[["engine_id", "cycle"] + SETTING_COLUMNS + SENSOR_COLUMNS].copy()
+    result["operating_regime"] = [f"Regime {int(x) + 1}" for x in regime_ids]
+    result["anomaly"] = labels
+    result["anomaly_score"] = scores
+    metadata = {
+        "n_regimes": int(n_regimes),
+        "regimes": model_details,
+        "min_local_model_rows": 40,
+        "method": "KMeans on operating settings + regime-specific Isolation Forest",
+    }
+    return result, metadata, feature_cols
