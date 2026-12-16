@@ -417,6 +417,10 @@ def main():
         # Robust-deviation profile: diagnostic indicator, not causal feature attribution.
         st.markdown("#### Sensor-level investigation")
         anomaly_feature_cols = st.session_state.get("anomaly_features", [])
+        flagged_features = flagged[["engine_id", "cycle"]].merge(
+            featured[["engine_id", "cycle"] + anomaly_feature_cols],
+            on=["engine_id", "cycle"], how="left"
+        )
         sensor_scores = {}
         for sensor in SENSOR_COLUMNS:
             related = [c for c in anomaly_feature_cols if c.startswith(sensor + "_")]
@@ -430,7 +434,7 @@ def main():
                 scale = spread / 1.349 if pd.notna(spread) and spread > 1e-9 else values.std()
                 if pd.isna(scale) or scale <= 1e-9:
                     continue
-                deviations.append((flagged[feature] - median).abs() / scale)
+                deviations.append((flagged_features[feature] - median).abs() / scale)
             if deviations:
                 sensor_scores[sensor] = pd.concat(deviations, axis=1).max(axis=1).mean()
         if sensor_scores:
