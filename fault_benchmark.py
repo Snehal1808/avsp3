@@ -26,6 +26,10 @@ def run_fault_injection_benchmark(
 
     rng = np.random.default_rng(random_state)
     injected = data.copy()
+    # Raw TXT/CSV parsers may infer integer dtypes for sensors whose values are
+    # whole numbers. Bias and drift produce fractional values, so normalize all
+    # sensor columns to float before assigning synthetic perturbations.
+    injected.loc[:, SENSOR_COLUMNS] = injected.loc[:, SENSOR_COLUMNS].astype("float64")
     injected["ground_truth_fault"] = False
     injected["injected_fault_type"] = "Normal"
     injected["injected_sensor"] = ""
