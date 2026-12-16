@@ -114,9 +114,15 @@ def test_fault_injection_accepts_integer_sensor_columns():
             rows.append(row)
     raw = pd.DataFrame(rows, columns=RAW_COLUMNS)
 
-    comparison, metrics, metadata = run_fault_injection_benchmark(raw)
+    comparison, metrics, metadata = run_fault_injection_benchmark(raw, severity="Moderate")
 
     assert not comparison.empty
     assert len(metrics) == 2
     assert comparison["ground_truth_fault"].any()
     assert metadata["injected_observations"] > 0
+    assert metadata["severity"] == "Moderate"
+    assert len(metadata["fault_type_metrics"]) == 6
+    assert {row["fault_type"] for row in metadata["fault_type_metrics"]} == {"Bias", "Drift", "Stuck"}
+    assert metadata["best_thresholds"]
+    assert metadata["threshold_sweep"]
+    assert all(0.0 <= row["f1_score"] <= 1.0 for row in metadata["fault_type_metrics"])
