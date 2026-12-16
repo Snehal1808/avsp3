@@ -316,53 +316,166 @@ def main():
         if featured is None:
             st.info("Upload raw telemetry first. The bundled final RUL CSV does not contain cycle-level sensor readings.")
             return
+
         if st.button("Run Isolation Forest", type="primary"):
             try:
                 anomalies, detector, cols = fit_anomaly_model(featured)
                 st.session_state.anomalies = anomalies
                 st.session_state.anomaly_features = cols
+                st.session_state.anomaly_source_name = st.session_state.source_name
             except Exception as exc:
                 st.error(str(exc))
+                return
+
         anomalies = st.session_state.get("anomalies")
-        if anomalies is not None:
-            count = int(anomalies.anomaly.sum())
-            a, b = st.columns(2)
-            a.metric("Flagged observations", f"{count:,}")
-            b.metric("Flagged proportion", f"{count / len(anomalies):.1%}")
-            st.dataframe(anomalies[anomalies.anomaly].sort_values("anomaly_score", ascending=False).head(100),
-                         use_container_width=True, hide_index=True)
-            # Avoid one Plotly facet per engine: large fleets can exceed
-            # Plotly's maximum subplot spacing and crash the entire page.
-            engine_ids = sorted(anomalies["engine_id"].dropna().unique().tolist())
-            if engine_ids:
-                selected_engine = st.selectbox(
-                    "Engine to inspect",
-                    engine_ids,
-                    key="anomaly_engine_select",
-                    help="Choose one engine to view anomaly scores across operating cycles."
-                )
-                engine_anomalies = anomalies[anomalies["engine_id"] == selected_engine].sort_values("cycle")
-                fig = px.scatter(
-                    engine_anomalies,
-                    x="cycle",
-                    y="anomaly_score",
-                    color="anomaly",
-                    color_discrete_map={True: "#ef4444", False: "#38bdf8"},
-                    hover_data=["engine_id", "cycle", "anomaly_score"],
-                    title=f"Anomaly scores · Engine {selected_engine}"
-                )
-                fig.update_layout(
-                    template="plotly_dark",
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    xaxis_title="Operating cycle",
-                    yaxis_title="Isolation Forest anomaly score",
-                    legend_title="Flagged outlier"
-                )
-                st.plotly_chart(fig, use_container_width=True)
-            else:
-                st.info("No engine-level observations are available to plot.")
-            st.caption("Isolation Forest is fitted to the uploaded dataset. Flags are unsupervised outliers, not confirmed component failures.")
+        if anomalies is None or st.session_state.get("anomaly_source_name") != st.session_state.source_name:
+            st.info("Run Isolation Forest for the currently active uploaded dataset to view its anomaly analysis.")
+            return
+
+        anomalies = anomalies.copy()
+        total_rows = len(anomalies)
+        flagged = anomalies[anomalies["anomaly"]].copy()
+        count = len(flagged)
+        if count == 0:
+            st.success("No observations were flagged by Isolation Forest for this dataset.")
+            return
+
+        # Severity is a relative ranking within this uploaded dataset, not a physical fault grade.
+        q98 = float(anomalies["anomaly_score"].quantile(0.98))
+        q99 = float(anomalies["anomaly_score"].quantile(0.99))
+        flagged["severity"] = np.select(
+            [flagged["anomaly_score"] >= q99, flagged["anomaly_score"] >= q98],
+            ["High", "Medium"], default="Low"
+        )
+        flagged["score_percentile"] = flagged["anomaly_score"].rank(pct=True) * 100
+        anomalies = anomalies.merge(
+            flagged[["engine_id", "cycle", "severity", "score_percentile"]],
+            on=["engine_id", "cycle"], how="left"
+        )
+        flagged = anomalies[anomalies["anomaly"]].copy()
+
+        # Fleet-level summary and optional RUL context for the final observation of each engine.
+        fleet = anomalies.groupby("engine_id").agg(
+            observations=("cycle", "size"),
+            flagged_observations=("anomaly", "sum"),
+            mean_anomaly_score=("anomaly_score", "mean"),
+            max_anomaly_score=("anomaly_score", "max")
+        ).reset_index()
+        fleet["flagged_rate"] = fleet["flagged_observations"] / fleet["observations"]
+        first_flags = flagged.groupby("engine_id")["cycle"].min().rename("first_flagged_cycle")
+        fleet = fleet.merge(first_flags, on="engine_id", how="left")
+        active_predictions = st.session_state.get("predictions")
+        if active_predictions is not None and "predicted_RUL" in active_predictions.columns:
+            fleet = fleet.merge(
+                active_predictions[["engine_id", "predicted_RUL"]].drop_duplicates("engine_id"),
+                on="engine_id", how="left"
+            )
+        fleet = fleet.sort_values(["flagged_observations", "max_anomaly_score"], ascending=False)
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Flagged observations", f"{count:,}")
+        c2.metric("Flagged proportion", f"{count / max(total_rows, 1):.1%}")
+        c3.metric("Engines with flags", f"{flagged.engine_id.nunique():,}")
+        c4.metric("Highest anomaly score", f"{anomalies.anomaly_score.max():.3f}")
+
+        st.markdown("#### Severity distribution")
+        severity_counts = flagged["severity"].value_counts().reindex(["High", "Medium", "Low"], fill_value=0)
+        sev_cols = st.columns(3)
+        for col, label in zip(sev_cols, ["High", "Medium", "Low"]):
+            col.metric(f"{label} relative severity", f"{int(severity_counts[label]):,}")
+
+        st.caption("Severity is ranked relative to this dataset's anomaly-score distribution (98th/99th percentiles). It is not a calibrated probability or maintenance fault grade.")
+
+        st.markdown("#### Fleet-wide anomaly ranking")
+        fleet_columns = ["engine_id", "flagged_observations", "flagged_rate", "first_flagged_cycle", "max_anomaly_score", "mean_anomaly_score"]
+        if "predicted_RUL" in fleet.columns:
+            fleet_columns.append("predicted_RUL")
+            st.caption("Predicted RUL is shown as contextual model output only. Its model was trained on FD004; uploads from other subsets, such as FD002, are out-of-distribution and are not validated by this estimate.")
+        st.dataframe(
+            fleet[fleet_columns].rename(columns={
+                "engine_id": "Engine", "flagged_observations": "Flagged cycles",
+                "flagged_rate": "Flagged rate", "first_flagged_cycle": "First flagged cycle",
+                "max_anomaly_score": "Maximum score", "mean_anomaly_score": "Mean score",
+                "predicted_RUL": "Predicted RUL (cycles)"
+            }).style.format({"Flagged rate": "{:.1%}", "Maximum score": "{:.4f}", "Mean score": "{:.4f}"}),
+            use_container_width=True, hide_index=True
+        )
+        st.download_button(
+            "Download fleet anomaly ranking",
+            fleet.to_csv(index=False),
+            "aerosense_fleet_anomaly_ranking.csv",
+            "text/csv"
+        )
+
+        st.markdown("#### Most anomalous observations")
+        display_cols = ["engine_id", "cycle", "anomaly_score", "severity", "score_percentile"] + SENSOR_COLUMNS
+        st.dataframe(
+            flagged.sort_values("anomaly_score", ascending=False)[display_cols].head(100),
+            use_container_width=True, hide_index=True
+        )
+
+        # Robust-deviation profile: diagnostic indicator, not causal feature attribution.
+        st.markdown("#### Sensor-level investigation")
+        anomaly_feature_cols = st.session_state.get("anomaly_features", [])
+        sensor_scores = {}
+        for sensor in SENSOR_COLUMNS:
+            related = [c for c in anomaly_feature_cols if c.startswith(sensor + "_")]
+            if not related:
+                continue
+            deviations = []
+            for feature in related:
+                values = featured[feature].replace([np.inf, -np.inf], np.nan)
+                median = values.median()
+                spread = values.quantile(0.75) - values.quantile(0.25)
+                scale = spread / 1.349 if pd.notna(spread) and spread > 1e-9 else values.std()
+                if pd.isna(scale) or scale <= 1e-9:
+                    continue
+                deviations.append((flagged[feature] - median).abs() / scale)
+            if deviations:
+                sensor_scores[sensor] = pd.concat(deviations, axis=1).max(axis=1).mean()
+        if sensor_scores:
+            sensor_rank = pd.DataFrame(
+                [{"sensor": key, "mean_robust_deviation": value} for key, value in sensor_scores.items()]
+            ).sort_values("mean_robust_deviation", ascending=False).head(10)
+            fig_sensor = px.bar(
+                sensor_rank.sort_values("mean_robust_deviation"),
+                x="mean_robust_deviation", y="sensor", orientation="h",
+                title="Sensors with largest robust deviations among flagged rows"
+            )
+            fig_sensor.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+            st.plotly_chart(fig_sensor, use_container_width=True)
+            st.caption("This ranks unusual sensor behaviour using robust deviations in rolling mean, rolling standard deviation and cycle-to-cycle change. It is an investigation aid, not proof that a sensor caused the anomaly.")
+        else:
+            st.info("No usable sensor feature deviations were available for this dataset.")
+
+        st.markdown("#### Anomaly timeline")
+        engine_ids = sorted(anomalies["engine_id"].dropna().unique().tolist())
+        if engine_ids:
+            selected_engine = st.selectbox(
+                "Engine to inspect",
+                engine_ids,
+                key="anomaly_engine_select",
+                help="Choose one engine to inspect its anomaly scores across operating cycles."
+            )
+            engine_anomalies = anomalies[anomalies["engine_id"] == selected_engine].sort_values("cycle")
+            engine_flags = engine_anomalies[engine_anomalies["anomaly"]]
+            t1, t2, t3 = st.columns(3)
+            t1.metric("Flagged cycles", f"{len(engine_flags):,}")
+            t2.metric("First flagged cycle", str(int(engine_flags.cycle.min())) if not engine_flags.empty else "None")
+            t3.metric("Latest flagged cycle", str(int(engine_flags.cycle.max())) if not engine_flags.empty else "None")
+            fig = px.scatter(
+                engine_anomalies, x="cycle", y="anomaly_score", color="anomaly",
+                color_discrete_map={True: "#ef4444", False: "#38bdf8"},
+                hover_data=["engine_id", "cycle", "anomaly_score"],
+                title=f"Anomaly scores · Engine {selected_engine}"
+            )
+            fig.update_layout(
+                template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)", xaxis_title="Operating cycle",
+                yaxis_title="Isolation Forest anomaly score", legend_title="Flagged outlier"
+            )
+            st.plotly_chart(fig, use_container_width=True)
+        st.caption("Isolation Forest flags unusual observations relative to the uploaded dataset. It does not confirm component failures or establish maintenance instructions.")
         return
 
     if page == "Explainability":
