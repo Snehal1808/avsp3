@@ -49,3 +49,29 @@ def test_predictions_have_one_row_per_engine():
     )
     assert predictions.engine_id.tolist() == [1, 2]
     assert predictions.predicted_RUL.tolist() == [42.5, 42.5]
+
+
+
+def test_condition_aware_anomaly_detection_returns_regimes_and_finite_scores():
+    from preprocessing import fit_condition_aware_anomaly_model
+
+    rows = []
+    for engine in range(1, 5):
+        for cycle in range(1, 31):
+            # Two distinct operating-setting groups, with enough observations
+            # per regime to fit local detectors.
+            mode = 0.0 if engine <= 2 else 1.0
+            row = [engine, cycle, mode, mode * 0.5, 100.0 + mode]
+            row += [float(cycle + sensor * 0.1 + mode * sensor) for sensor in range(1, 22)]
+            rows.append(row)
+    raw = pd.DataFrame(rows, columns=RAW_COLUMNS)
+    featured = engineer_features(raw)
+    anomalies, metadata, feature_cols = fit_condition_aware_anomaly_model(featured)
+
+    assert len(anomalies) == len(raw)
+    assert anomalies["operating_regime"].nunique() == 2
+    assert anomalies["anomaly"].dtype == bool
+    assert np.isfinite(anomalies["anomaly_score"]).all()
+    assert feature_cols
+    assert metadata["n_regimes"] == 2
+    assert all(item["detector"] == "regime-specific" for item in metadata["regimes"])
