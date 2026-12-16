@@ -543,13 +543,18 @@ def main():
                         "average_precision": "Average precision"
                     })
                     st.markdown("##### Best labelled-set threshold (diagnostic only)")
+                    # Keep the diagnostic table robust to missing or non-numeric
+                    # values from older cached benchmark results. Styler formatters
+                    # can raise when a cached column contains an unexpected value.
+                    numeric_columns = [
+                        "Diagnostic threshold", "Precision", "Recall",
+                        "Best F1-score", "Average precision"
+                    ]
+                    for column in numeric_columns:
+                        if column in best_table.columns:
+                            best_table[column] = pd.to_numeric(best_table[column], errors="coerce")
                     st.dataframe(
-                        best_table.style.format({
-                            "Diagnostic threshold": "{:.5f}", "Precision": "{:.1%}",
-                            "Recall": "{:.1%}", "Best F1-score": "{:.1%}",
-                            "Average precision": "{:.1%}"
-                        }),
-                        use_container_width=True, hide_index=True
+                        best_table, use_container_width=True, hide_index=True
                     )
                 st.caption(benchmark_metadata.get("threshold_warning", ""))
 
