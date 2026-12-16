@@ -128,4 +128,8 @@ def test_fault_injection_accepts_integer_sensor_columns():
     assert comparison["robust_sensor_flag"].dtype == bool
     assert metadata["best_thresholds"]
     assert metadata["threshold_sweep"]
+    assert 0.0 < metadata["positive_prevalence"] < 1.0
+    assert set(metadata["average_precision"]) == {"Global Isolation Forest", "Condition-aware Isolation Forest", "Robust Sensor Deviation"}
+    assert all(0.0 <= value <= 1.0 for value in metadata["average_precision"].values())
+    assert all("f1_score" in value and "threshold" in value for value in metadata["best_thresholds"].values())
     assert all(0.0 <= row["f1_score"] <= 1.0 for row in metadata["fault_type_metrics"])
