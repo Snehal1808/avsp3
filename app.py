@@ -13,6 +13,8 @@ import streamlit as st
 from sklearn.ensemble import IsolationForest
 from sklearn.preprocessing import RobustScaler
 
+from fault_benchmark import run_fault_injection_benchmark
+
 from preprocessing import (
     SENSOR_COLUMNS,
     load_telemetry,
@@ -285,6 +287,8 @@ def main():
                         "anomalies", "anomaly_features", "anomaly_regime_metadata",
                         "anomaly_source_name", "anomaly_comparison",
                         "anomaly_comparison_summary", "anomaly_comparison_metadata",
+                        "fault_benchmark_rows", "fault_benchmark_metrics",
+                        "fault_benchmark_metadata", "fault_benchmark_source_name",
                     ):
                         st.session_state.pop(result_key, None)
                 st.success(f"Predictions generated for {len(predictions)} engines. The dashboard is now using this uploaded dataset.")
@@ -427,6 +431,59 @@ def main():
                 "Download held-out comparison",
                 comparison.to_csv(index=False),
                 "aerosense_anomaly_model_comparison.csv",
+                "text/csv"
+            )
+
+        st.markdown("#### Controlled synthetic fault-injection benchmark")
+        st.caption("This experiment injects known bias, drift and stuck-sensor faults into held-out cycles only. Metrics measure recovery of these simulated perturbations, not real aircraft failures.")
+        benchmark_contamination = st.slider(
+            "Fault benchmark contamination", min_value=0.01, max_value=0.15,
+            value=0.05, step=0.01, key="fault_benchmark_contamination",
+            help="Threshold setting for both unsupervised detectors; it is not an assumed real fault prevalence."
+        )
+        if st.button("Run controlled fault-injection benchmark", key="run_fault_benchmark"):
+            try:
+                with st.spinner("Injecting held-out sensor faults and evaluating detectors..."):
+                    benchmark_rows, benchmark_metrics, benchmark_metadata = run_fault_injection_benchmark(
+                        featured, contamination=benchmark_contamination
+                    )
+                st.session_state.fault_benchmark_rows = benchmark_rows
+                st.session_state.fault_benchmark_metrics = benchmark_metrics
+                st.session_state.fault_benchmark_metadata = benchmark_metadata
+                st.session_state.fault_benchmark_source_name = st.session_state.source_name
+                st.success("Controlled benchmark completed.")
+            except Exception as exc:
+                st.error(f"Fault-injection benchmark could not be completed: {exc}")
+
+        benchmark_metrics = st.session_state.get("fault_benchmark_metrics")
+        if benchmark_metrics is not None and st.session_state.get("fault_benchmark_source_name") == st.session_state.source_name:
+            benchmark_metadata = st.session_state.get("fault_benchmark_metadata", {})
+            st.write(
+                f"Injected {benchmark_metadata.get('injected_observations', 0):,} labelled observations "
+                f"across {benchmark_metadata.get('injected_engines', 0)} engines."
+            )
+            st.caption(
+                f"Fault types: {benchmark_metadata.get('fault_type_counts', {})}. "
+                f"Split: {benchmark_metadata.get('split', '')}."
+            )
+            st.dataframe(
+                benchmark_metrics.rename(columns={
+                    "detector": "Detector", "precision": "Precision", "recall": "Recall",
+                    "f1_score": "F1-score", "false_positive_rate": "False-positive rate",
+                    "true_positives": "True positives", "false_positives": "False positives",
+                    "false_negatives": "False negatives", "true_negatives": "True negatives"
+                }).style.format({
+                    "Precision": "{:.1%}", "Recall": "{:.1%}", "F1-score": "{:.1%}",
+                    "False-positive rate": "{:.1%}"
+                }),
+                use_container_width=True, hide_index=True
+            )
+            st.caption("Ground truth covers only the injected intervals. Rolling features can carry fault effects into nearby cycles, so this is a controlled benchmark rather than a complete physical-fault simulation.")
+            benchmark_rows = st.session_state.fault_benchmark_rows
+            st.download_button(
+                "Download labelled fault-benchmark results",
+                benchmark_rows.to_csv(index=False),
+                "aerosense_fault_injection_benchmark.csv",
                 "text/csv"
             )
 
