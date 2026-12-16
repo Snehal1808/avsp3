@@ -17,7 +17,8 @@ from preprocessing import (
     SENSOR_COLUMNS,
     load_telemetry,
     make_engine_predictions,
-    fit_condition_aware_anomaly_model
+    fit_condition_aware_anomaly_model,
+    evaluate_anomaly_models
 )
 
 from backend.storage import init_db, save_observation, load_history, load_alerts
@@ -358,6 +359,71 @@ def main():
                 f'{r["operating_regime"]}: {r["detector"]} ({r["observations"]:,} rows)'
                 for r in regime_metadata["regimes"]
             ))
+
+        st.markdown("#### Global vs condition-aware model evaluation")
+        st.caption("A per-engine temporal holdout trains on earlier cycles and evaluates on later cycles. Because this dataset has no verified fault labels, compare score distributions and flag rates only—not accuracy, precision or recall.")
+        eval_contamination = st.slider(
+            "Evaluation contamination", min_value=0.01, max_value=0.10, value=0.03,
+            step=0.01, key="anomaly_eval_contamination",
+            help="Sets the training-score threshold for both detectors; it is not a measured fault prevalence."
+        )
+        if st.button("Run held-out model comparison", key="run_anomaly_comparison"):
+            try:
+                comparison, comparison_summary, comparison_metadata = evaluate_anomaly_models(
+                    featured, contamination=eval_contamination
+                )
+                st.session_state.anomaly_comparison = comparison
+                st.session_state.anomaly_comparison_summary = comparison_summary
+                st.session_state.anomaly_comparison_metadata = comparison_metadata
+                st.success("Held-out comparison completed.")
+            except Exception as exc:
+                st.error(f"Comparison could not be completed: {exc}")
+        comparison_summary = st.session_state.get("anomaly_comparison_summary")
+        if comparison_summary is not None and st.session_state.get("anomaly_source_name") == st.session_state.source_name:
+            comparison_metadata = st.session_state.get("anomaly_comparison_metadata", {})
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Training observations", f'{comparison_metadata.get("train_observations", 0):,}')
+            m2.metric("Held-out observations", f'{comparison_metadata.get("test_observations", 0):,}')
+            m3.metric("Operating regimes", str(comparison_metadata.get("n_regimes", 0)))
+            st.caption(comparison_metadata.get("split", ""))
+            st.dataframe(
+                comparison_summary.rename(columns={
+                    "model": "Detector", "test_observations": "Held-out rows",
+                    "flagged_observations": "Flagged rows", "flagged_rate": "Flagged rate",
+                    "score_p95": "Score 95th percentile", "score_p99": "Score 99th percentile"
+                }).style.format({"Flagged rate": "{:.2%}", "Score 95th percentile": "{:.4f}", "Score 99th percentile": "{:.4f}"}),
+                use_container_width=True, hide_index=True
+            )
+            comparison = st.session_state.anomaly_comparison
+            score_long = comparison.melt(
+                id_vars=["operating_regime"], value_vars=["global_score", "condition_aware_score"],
+                var_name="Detector", value_name="Anomaly score"
+            )
+            score_long["Detector"] = score_long["Detector"].map({
+                "global_score": "Global", "condition_aware_score": "Condition-aware"
+            })
+            fig_eval = px.box(
+                score_long, x="Detector", y="Anomaly score", color="Detector",
+                title="Held-out anomaly-score distributions", points=False
+            )
+            fig_eval.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+            st.plotly_chart(fig_eval, use_container_width=True)
+            regime_eval = pd.DataFrame(comparison_metadata.get("regimes", []))
+            if not regime_eval.empty:
+                st.markdown("##### Held-out flagged rate by operating regime")
+                fig_regime = px.bar(
+                    regime_eval, x="operating_regime", y="flagged_test_rate", color="detector",
+                    title="Condition-aware detector · held-out flag rate by regime",
+                    hover_data=["train_observations", "test_observations", "flagged_test_observations"]
+                )
+                fig_regime.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", yaxis_tickformat=".0%")
+                st.plotly_chart(fig_regime, use_container_width=True)
+            st.download_button(
+                "Download held-out comparison",
+                comparison.to_csv(index=False),
+                "aerosense_anomaly_model_comparison.csv",
+                "text/csv"
+            )
 
         # Fleet-level summary and optional RUL context for the final observation of each engine.
         fleet = anomalies.groupby("engine_id").agg(
