@@ -1,14 +1,40 @@
-"""Controlled fault-injection benchmark for unsupervised telemetry detectors.
+"""Controlled synthetic fault-injection benchmark for anomaly detectors.
 
-Faults are injected only into each engine's temporally held-out tail. Labels
-describe known synthetic perturbations, not real aircraft failures.
+Labels represent deliberately injected telemetry perturbations, not real failures.
 """
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from sklearn.metrics import precision_recall_curve
 
-from preprocessing import RAW_COLUMNS, SENSOR_COLUMNS, validate_telemetry, engineer_features, evaluate_anomaly_models
+from preprocessing import (
+    RAW_COLUMNS, SENSOR_COLUMNS, validate_telemetry, engineer_features,
+    evaluate_anomaly_models,
+)
+
+SEVERITY_LEVELS = {
+    "Mild": {"bias": 2.0, "drift": 3.0},
+    "Moderate": {"bias": 4.0, "drift": 5.0},
+    "Severe": {"bias": 6.0, "drift": 8.0},
+}
+
+
+def _binary_metrics(truth: np.ndarray, pred: np.ndarray) -> dict:
+    tp = int(np.sum(truth & pred))
+    fp = int(np.sum(~truth & pred))
+    fn = int(np.sum(truth & ~pred))
+    tn = int(np.sum(~truth & ~pred))
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    fpr = fp / (fp + tn) if fp + tn else 0.0
+    return {
+        "true_positives": tp, "false_positives": fp,
+        "false_negatives": fn, "true_negatives": tn,
+        "precision": precision, "recall": recall,
+        "f1_score": f1, "false_positive_rate": fpr,
+    }
 
 
 def run_fault_injection_benchmark(
@@ -16,27 +42,27 @@ def run_fault_injection_benchmark(
     contamination: float = 0.03,
     train_fraction: float = 0.70,
     random_state: int = 42,
+    severity: str = "Severe",
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    """Inject deterministic bias, drift and stuck-sensor faults into held-out cycles."""
+    """Inject bias, drift and stuck-sensor faults into per-engine held-out tails."""
     data = validate_telemetry(raw)
     if not 0.5 <= train_fraction < 1:
         raise ValueError("train_fraction must be at least 0.5 and less than 1.")
+    if severity not in SEVERITY_LEVELS:
+        raise ValueError(f"severity must be one of: {', '.join(SEVERITY_LEVELS)}")
     if len(data) < 60 or data.engine_id.nunique() < 2:
         raise ValueError("Upload at least 60 telemetry rows across two or more engines.")
 
     rng = np.random.default_rng(random_state)
     injected = data.copy()
-    # Cast each sensor column individually. A multi-column .loc assignment can
-    # preserve the original integer block dtypes in some pandas versions, which
-    # then rejects fractional bias/drift values during the later cell assignment.
     for sensor_column in SENSOR_COLUMNS:
         injected[sensor_column] = pd.to_numeric(
             injected[sensor_column], errors="raise"
         ).astype(np.float64)
+
     injected["ground_truth_fault"] = False
     injected["injected_fault_type"] = "Normal"
     injected["injected_sensor"] = ""
-
     scales = {}
     for sensor in SENSOR_COLUMNS:
         q1, q3 = data[sensor].quantile([0.25, 0.75])
@@ -45,6 +71,7 @@ def run_fault_injection_benchmark(
             scale = float(data[sensor].std())
         scales[sensor] = max(scale if np.isfinite(scale) else 0.0, 1e-6)
 
+    multipliers = SEVERITY_LEVELS[severity]
     fault_types = ["Bias", "Drift", "Stuck"]
     injected_engines = 0
     for engine_index, (_, group) in enumerate(injected.groupby("engine_id", sort=True)):
@@ -62,9 +89,9 @@ def run_fault_injection_benchmark(
         original = injected.loc[fault_idx, sensor].to_numpy(dtype=float)
 
         if fault_type == "Bias":
-            changed = original + 6.0 * scale
+            changed = original + multipliers["bias"] * scale
         elif fault_type == "Drift":
-            changed = original + np.linspace(0.0, 8.0 * scale, len(fault_idx))
+            changed = original + np.linspace(0.0, multipliers["drift"] * scale, len(fault_idx))
         else:
             stuck_value = float(injected.loc[ordered[split - 1], sensor])
             changed = np.full(len(fault_idx), stuck_value)
@@ -78,40 +105,78 @@ def run_fault_injection_benchmark(
     if not injected["ground_truth_fault"].any():
         raise ValueError("No eligible held-out engine histories were available for fault injection.")
 
-    labels = injected[["engine_id", "cycle", "ground_truth_fault", "injected_fault_type", "injected_sensor"]]
+    labels = injected[[
+        "engine_id", "cycle", "ground_truth_fault", "injected_fault_type", "injected_sensor"
+    ]]
     featured = engineer_features(injected[RAW_COLUMNS])
-    comparison, _, metadata = evaluate_anomaly_models(
+    comparison, _, model_metadata = evaluate_anomaly_models(
         featured, contamination=contamination, train_fraction=train_fraction
     )
-    comparison = comparison.merge(labels, on=["engine_id", "cycle"], how="left", validate="one_to_one")
+    comparison = comparison.merge(
+        labels, on=["engine_id", "cycle"], how="left", validate="one_to_one"
+    )
     comparison["ground_truth_fault"] = comparison["ground_truth_fault"].fillna(False).astype(bool)
 
-    truth = comparison["ground_truth_fault"].to_numpy(dtype=bool)
+    detector_columns = [
+        ("Global Isolation Forest", "global_flag", "global_score"),
+        ("Condition-aware Isolation Forest", "condition_aware_flag", "condition_aware_score"),
+    ]
     metric_rows = []
-    for detector, prediction_col in [
-        ("Global Isolation Forest", "global_flag"),
-        ("Condition-aware Isolation Forest", "condition_aware_flag"),
-    ]:
-        pred = comparison[prediction_col].to_numpy(dtype=bool)
-        tp, fp = int(np.sum(truth & pred)), int(np.sum(~truth & pred))
-        fn, tn = int(np.sum(truth & ~pred)), int(np.sum(~truth & ~pred))
-        precision = tp / (tp + fp) if tp + fp else 0.0
-        recall = tp / (tp + fn) if tp + fn else 0.0
-        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
-        fpr = fp / (fp + tn) if fp + tn else 0.0
-        metric_rows.append({
-            "detector": detector, "true_positives": tp, "false_positives": fp,
-            "false_negatives": fn, "true_negatives": tn, "precision": precision,
-            "recall": recall, "f1_score": f1, "false_positive_rate": fpr,
-        })
+    type_metric_rows = []
+    threshold_rows = []
+    best_thresholds = {}
+    truth = comparison["ground_truth_fault"].to_numpy(dtype=bool)
 
-    metadata.update({
+    for detector, prediction_col, score_col in detector_columns:
+        pred = comparison[prediction_col].to_numpy(dtype=bool)
+        metric_rows.append({"detector": detector, "evaluation": "All injected faults", **_binary_metrics(truth, pred)})
+
+        for fault_type in ("Bias", "Drift", "Stuck"):
+            type_truth = comparison["injected_fault_type"].eq(fault_type).to_numpy()
+            type_metric_rows.append({
+                "detector": detector, "fault_type": fault_type,
+                **_binary_metrics(type_truth, pred),
+            })
+
+        # This labelled-set threshold sweep is an optimistic diagnostic only:
+        # the selected threshold must not be reused as a deployment threshold.
+        scores = comparison[score_col].to_numpy(dtype=float)
+        precision_curve, recall_curve, thresholds = precision_recall_curve(truth, scores)
+        if len(thresholds):
+            f1_values = (
+                2 * precision_curve[:-1] * recall_curve[:-1]
+                / np.maximum(precision_curve[:-1] + recall_curve[:-1], 1e-12)
+            )
+            best_idx = int(np.argmax(f1_values))
+            best_threshold = float(thresholds[best_idx])
+            best_thresholds[detector] = {
+                "threshold": best_threshold,
+                "precision": float(precision_curve[best_idx]),
+                "recall": float(recall_curve[best_idx]),
+                "f1_score": float(f1_values[best_idx]),
+            }
+            for idx in np.linspace(0, len(thresholds) - 1, min(30, len(thresholds)), dtype=int):
+                threshold_rows.append({
+                    "detector": detector, "threshold": float(thresholds[idx]),
+                    "precision": float(precision_curve[idx]),
+                    "recall": float(recall_curve[idx]),
+                    "f1_score": float(f1_values[idx]),
+                })
+
+    metadata = {
+        **model_metadata,
         "benchmark": "Synthetic held-out sensor fault injection",
+        "severity": severity,
+        "severity_multipliers": multipliers,
         "injected_engines": int(injected_engines),
         "injected_observations": int(labels["ground_truth_fault"].sum()),
         "fault_type_counts": labels.loc[labels.ground_truth_fault, "injected_fault_type"].value_counts().to_dict(),
-        "fault_types": "Bias (+6 robust scales), linear drift (up to +8 robust scales), stuck sensor",
+        "fault_types": "Bias, linear drift, stuck sensor",
         "label_scope": "Known synthetic perturbations only; not verified real-world failure labels",
         "random_state": int(random_state),
-    })
+        "fault_type_metrics": type_metric_rows,
+        "threshold_sweep": threshold_rows,
+        "best_thresholds": best_thresholds,
+        "threshold_warning": "Best thresholds are selected using the labelled synthetic evaluation set; they are optimistic diagnostics and must not be deployed without a separate calibration set.",
+    }
     return comparison, pd.DataFrame(metric_rows), metadata
