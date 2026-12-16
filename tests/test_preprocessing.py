@@ -117,7 +117,7 @@ def test_fault_injection_accepts_integer_sensor_columns():
     comparison, metrics, metadata = run_fault_injection_benchmark(raw, severity="Moderate")
 
     assert not comparison.empty
-    assert len(metrics) == 2
+    assert len(metrics) == 3
     assert comparison["ground_truth_fault"].any()
     assert metadata["injected_observations"] > 0
     assert metadata["severity"] == "Moderate"
