@@ -121,8 +121,11 @@ def test_fault_injection_accepts_integer_sensor_columns():
     assert comparison["ground_truth_fault"].any()
     assert metadata["injected_observations"] > 0
     assert metadata["severity"] == "Moderate"
-    assert len(metadata["fault_type_metrics"]) == 6
+    assert len(metadata["fault_type_metrics"]) == 9
     assert {row["fault_type"] for row in metadata["fault_type_metrics"]} == {"Bias", "Drift", "Stuck"}
+    assert set(metrics["detector"]) == {"Global Isolation Forest", "Condition-aware Isolation Forest", "Robust Sensor Deviation"}
+    assert comparison["robust_sensor_score"].notna().all()
+    assert comparison["robust_sensor_flag"].dtype == bool
     assert metadata["best_thresholds"]
     assert metadata["threshold_sweep"]
     assert all(0.0 <= row["f1_score"] <= 1.0 for row in metadata["fault_type_metrics"])
