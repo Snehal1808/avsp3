@@ -193,6 +193,15 @@ def page_live(artifact):
     live_panel()
 
 def main():
+    # Keep uploaded results separate from the bundled demonstration predictions.
+    defaults = {
+        "raw_telemetry": None, "predictions": None, "featured_data": None,
+        "source_name": "No file uploaded", "dataset_mode": "Preloaded demo"
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
     st.sidebar.markdown("## ✈️ AeroSense")
     st.sidebar.caption("Aircraft Engine Predictive Maintenance")
     pages = ["Fleet Overview", "Engine Diagnostics", "Sensor Monitoring", "Model Performance",
@@ -200,21 +209,36 @@ def main():
              "Explainability", "Prediction History", "Alerts"]
     page = st.sidebar.radio("Navigation", pages)
     st.sidebar.divider()
-    st.sidebar.markdown("**Dataset**")
+    st.sidebar.markdown("**Active dataset**")
+    uploaded_available = st.session_state.predictions is not None
+    mode_options = ["Preloaded demo"] + (["Uploaded dataset"] if uploaded_available else [])
+    if st.session_state.dataset_mode not in mode_options:
+        st.session_state.dataset_mode = "Preloaded demo"
+    selected_source = st.sidebar.radio("Data source", mode_options, key="dataset_mode",
+                                        help="Choose the bundled example predictions or results generated from your uploaded telemetry.")
+    if st.sidebar.button("Reset to preloaded demo", use_container_width=True):
+        st.session_state.raw_telemetry = None
+        st.session_state.predictions = None
+        st.session_state.featured_data = None
+        st.session_state.source_name = "No file uploaded"
+        st.session_state.dataset_mode = "Preloaded demo"
+        st.session_state.pop("anomalies", None)
+        st.rerun()
     st.sidebar.caption("NASA C-MAPSS · FD004")
     st.sidebar.caption("XGBoost · RUL regression · engineered sensor features")
-    st.sidebar.caption("Live mode: recorded telemetry replay")
+    st.sidebar.caption("Replay uses recorded telemetry, not a live aircraft feed.")
     st.markdown('<div class="hero"><h1>AeroSense Engine Health Monitoring</h1><p>Predictive maintenance · RUL estimation · Anomaly monitoring · NASA C-MAPSS FD004</p></div>', unsafe_allow_html=True)
+    if selected_source == "Uploaded dataset":
+        st.info(f"Active source: uploaded file — {st.session_state.source_name}")
+        active_featured = st.session_state.featured_data
+    else:
+        st.info("Active source: preloaded NASA FD004 demonstration predictions.")
+        active_featured = None
 
     # Avoid loading the large model until a prediction-related page needs it.
     artifact = None
     if page not in ["Fleet Overview", "Model Performance", "Prediction History", "Alerts"]:
         artifact = get_artifact()
-
-    if "raw_telemetry" not in st.session_state: st.session_state.raw_telemetry = None
-    if "predictions" not in st.session_state: st.session_state.predictions = None
-    if "featured_data" not in st.session_state: st.session_state.featured_data = None
-    if "source_name" not in st.session_state: st.session_state.source_name = "No file uploaded"
 
     if page == "Data Upload & Prediction":
         st.subheader("Upload engine telemetry")
@@ -229,7 +253,9 @@ def main():
                     st.session_state.predictions = predictions
                     st.session_state.featured_data = featured
                     st.session_state.source_name = uploaded.name
-                st.success(f"Predictions generated for {len(predictions)} engines.")
+                    st.session_state.dataset_mode = "Uploaded dataset"
+                    st.session_state.pop("anomalies", None)
+                st.success(f"Predictions generated for {len(predictions)} engines. The dashboard is now using this uploaded dataset.")
             except Exception as exc:
                 st.error(f"Prediction failed: {exc}")
         if st.session_state.predictions is not None:
@@ -239,12 +265,15 @@ def main():
         return
 
     if page == "Live Telemetry Replay":
-        page_live(artifact)
+        if selected_source != "Uploaded dataset":
+            st.info("Select Uploaded dataset in the sidebar and upload raw telemetry to use replay.")
+        else:
+            page_live(artifact)
         return
 
     if page == "Anomaly Detection":
         st.subheader("Unsupervised sensor anomaly detection")
-        featured = st.session_state.featured_data
+        featured = active_featured
         if featured is None:
             st.info("Upload raw telemetry first. The bundled final RUL CSV does not contain cycle-level sensor readings.")
             return
@@ -271,7 +300,20 @@ def main():
         return
 
     if page == "Explainability":
-        show_model_explanation(artifact)
+        # Global feature importance is available for either source; local SHAP needs uploaded sensor rows.
+        if selected_source == "Preloaded demo":
+            st.info("The bundled demo contains final-cycle predictions only. Upload raw telemetry for engine-specific SHAP explanations.")
+            model = artifact["model"]
+            feature_cols = artifact["feature_cols"]
+            if hasattr(model, "feature_importances_"):
+                imp = pd.DataFrame({"feature": feature_cols, "importance": model.feature_importances_})
+                imp = imp.sort_values("importance", ascending=False).head(20)
+                fig = px.bar(imp.sort_values("importance"), x="importance", y="feature", orientation="h",
+                             title="Top XGBoost feature importance")
+                fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+                st.plotly_chart(fig, use_container_width=True)
+        else:
+            show_model_explanation(artifact)
         return
 
     if page == "Prediction History":
@@ -309,20 +351,25 @@ def main():
         st.caption("Validation performance is dataset-specific and does not establish operational aircraft performance.")
         return
 
-    predictions = st.session_state.predictions
-    if predictions is None and SAMPLE_PREDICTIONS_PATH.exists():
+    if selected_source == "Uploaded dataset":
+        predictions = st.session_state.predictions
+        if predictions is None:
+            st.warning("No uploaded predictions are available. Upload telemetry or switch to the preloaded demo.")
+            return
+        active_dataset_name = st.session_state.source_name
+    else:
+        if not SAMPLE_PREDICTIONS_PATH.exists():
+            st.error("The bundled demonstration prediction file is missing: fd004_test_predictions.csv")
+            return
         demo = pd.read_csv(SAMPLE_PREDICTIONS_PATH)
-        if "last_cycle" not in demo and "cycle" in demo: demo = demo.rename(columns={"cycle":"last_cycle"})
-        predictions = add_health(demo)
-        st.session_state.predictions = predictions
-        st.session_state.source_name = "Bundled FD004 test predictions"
-    if predictions is None:
-        st.info("Upload raw telemetry to generate predictions.")
-        return
+        if "last_cycle" not in demo and "cycle" in demo:
+            demo = demo.rename(columns={"cycle": "last_cycle"})
+        predictions = demo
+        active_dataset_name = "Bundled FD004 test predictions"
     predictions = add_health(predictions)
     if page == "Fleet Overview":
         st.subheader("Fleet Overview")
-        st.caption(f"Current source: {st.session_state.source_name}")
+        st.caption(f"Current source: {active_dataset_name}")
         c1,c2,c3,c4 = st.columns(4)
         c1.metric("Engines monitored", f"{len(predictions):,}")
         c2.metric("Average predicted RUL", f"{predictions.predicted_RUL.mean():.1f} cycles")
@@ -344,23 +391,23 @@ def main():
                      use_container_width=True,hide_index=True)
     elif page == "Engine Diagnostics":
         st.subheader("Engine Diagnostics")
-        if st.session_state.featured_data is None:
-            st.info("Upload raw telemetry to enable cycle-by-cycle diagnostics.")
+        if active_featured is None:
+            st.info("Cycle-by-cycle diagnostics require uploaded raw telemetry. The preloaded demo contains final-cycle predictions only.")
         else:
             engine=int(st.selectbox("Engine",sorted(predictions.engine_id.unique())))
             row=predictions[predictions.engine_id==engine].iloc[0]
             a,b,c=st.columns(3); a.metric("Predicted RUL",f"{row.predicted_RUL:.1f}"); b.metric("Last cycle",int(row.last_cycle)); c.metric("Health",row.health_status)
             sensor=st.selectbox("Sensor",SENSOR_COLUMNS)
-            data=st.session_state.featured_data.query("engine_id == @engine").sort_values("cycle")
+            data=active_featured.query("engine_id == @engine").sort_values("cycle")
             fig=px.line(data,x="cycle",y=sensor,title=f"{sensor} · Engine {engine}")
             fig.update_layout(template="plotly_dark")
             st.plotly_chart(fig,use_container_width=True)
     elif page == "Sensor Monitoring":
         st.subheader("Sensor Monitoring")
-        if st.session_state.featured_data is None:
-            st.info("Upload raw telemetry to inspect sensor trends.")
+        if active_featured is None:
+            st.info("Sensor trends require uploaded raw telemetry. The preloaded demo contains final-cycle predictions only.")
         else:
-            data=st.session_state.featured_data
+            data=active_featured
             engine=int(st.selectbox("Engine",sorted(data.engine_id.unique())))
             sensor=st.selectbox("Sensor",SENSOR_COLUMNS)
             ed=data[data.engine_id==engine].sort_values("cycle")
