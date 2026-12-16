@@ -331,10 +331,37 @@ def main():
             b.metric("Flagged proportion", f"{count / len(anomalies):.1%}")
             st.dataframe(anomalies[anomalies.anomaly].sort_values("anomaly_score", ascending=False).head(100),
                          use_container_width=True, hide_index=True)
-            fig = px.scatter(anomalies, x="cycle", y="anomaly_score", color="anomaly",
-                             facet_col="engine_id", facet_col_wrap=3, title="Anomaly scores by engine and cycle")
-            fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
-            st.plotly_chart(fig, use_container_width=True)
+            # Avoid one Plotly facet per engine: large fleets can exceed
+            # Plotly's maximum subplot spacing and crash the entire page.
+            engine_ids = sorted(anomalies["engine_id"].dropna().unique().tolist())
+            if engine_ids:
+                selected_engine = st.selectbox(
+                    "Engine to inspect",
+                    engine_ids,
+                    key="anomaly_engine_select",
+                    help="Choose one engine to view anomaly scores across operating cycles."
+                )
+                engine_anomalies = anomalies[anomalies["engine_id"] == selected_engine].sort_values("cycle")
+                fig = px.scatter(
+                    engine_anomalies,
+                    x="cycle",
+                    y="anomaly_score",
+                    color="anomaly",
+                    color_discrete_map={True: "#ef4444", False: "#38bdf8"},
+                    hover_data=["engine_id", "cycle", "anomaly_score"],
+                    title=f"Anomaly scores · Engine {selected_engine}"
+                )
+                fig.update_layout(
+                    template="plotly_dark",
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)",
+                    xaxis_title="Operating cycle",
+                    yaxis_title="Isolation Forest anomaly score",
+                    legend_title="Flagged outlier"
+                )
+                st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.info("No engine-level observations are available to plot.")
             st.caption("Isolation Forest is fitted to the uploaded dataset. Flags are unsupervised outliers, not confirmed component failures.")
         return
 
