@@ -99,3 +99,24 @@ def test_anomaly_model_comparison_uses_temporal_holdout_and_returns_both_detecto
     assert comparison["condition_aware_score"].notna().all()
     assert comparison["global_flag"].dtype == bool
     assert comparison["condition_aware_flag"].dtype == bool
+
+
+def test_fault_injection_accepts_integer_sensor_columns():
+    from fault_benchmark import run_fault_injection_benchmark
+
+    rows = []
+    for engine in (1, 2, 3):
+        for cycle in range(1, 81):
+            # Deliberately keep all sensor values integer-valued, matching CSVs
+            # that pandas may infer as int64 and that previously broke injection.
+            row = [engine, cycle, 0, 0, 100]
+            row += [cycle + sensor for sensor in range(1, 22)]
+            rows.append(row)
+    raw = pd.DataFrame(rows, columns=RAW_COLUMNS)
+
+    comparison, metrics, metadata = run_fault_injection_benchmark(raw)
+
+    assert not comparison.empty
+    assert len(metrics) == 2
+    assert comparison["ground_truth_fault"].any()
+    assert metadata["injected_observations"] > 0
