@@ -18,6 +18,8 @@ jobs:
           python-version: "3.11"
           cache: "pip"
       - name: Install test dependencies
-        run: python -m pip install --upgrade pip numpy pandas scikit-learn pytest
+        run: python -m pip install --upgrade pip numpy pandas scikit-learn==1.6.1 pytest
+      - name: Check Python syntax
+        run: python -m compileall -q app.py preprocessing.py backend tests
       - name: Run regression tests
         run: python -m pytest -q
