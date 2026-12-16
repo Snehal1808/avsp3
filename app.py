@@ -518,12 +518,39 @@ def main():
                     hover_data=["threshold", "f1_score"],
                     title="Precision–recall trade-off across score thresholds"
                 )
+                prevalence = float(benchmark_metadata.get("positive_prevalence", 0.0))
+                fig_threshold.add_hline(
+                    y=prevalence, line_dash="dash", line_color="#f59e0b",
+                    annotation_text=f"Random-ranking baseline ({prevalence:.1%} prevalence)",
+                    annotation_position="bottom right"
+                )
                 fig_threshold.update_layout(
                     template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
                     plot_bgcolor="rgba(0,0,0,0)", xaxis_tickformat=".0%",
                     yaxis_tickformat=".0%"
                 )
                 st.plotly_chart(fig_threshold, use_container_width=True)
+
+                best_rows = benchmark_metadata.get("best_thresholds", {})
+                if best_rows:
+                    best_table = pd.DataFrame([
+                        {"Detector": detector, **values,
+                         "average_precision": benchmark_metadata.get("average_precision", {}).get(detector)}
+                        for detector, values in best_rows.items()
+                    ]).rename(columns={
+                        "threshold": "Diagnostic threshold", "precision": "Precision",
+                        "recall": "Recall", "f1_score": "Best F1-score",
+                        "average_precision": "Average precision"
+                    })
+                    st.markdown("##### Best labelled-set threshold (diagnostic only)")
+                    st.dataframe(
+                        best_table.style.format({
+                            "Diagnostic threshold": "{:.5f}", "Precision": "{:.1%}",
+                            "Recall": "{:.1%}", "Best F1-score": "{:.1%}",
+                            "Average precision": "{:.1%}"
+                        }),
+                        use_container_width=True, hide_index=True
+                    )
                 st.caption(benchmark_metadata.get("threshold_warning", ""))
 
             benchmark_rows = st.session_state.fault_benchmark_rows
