@@ -280,7 +280,13 @@ def main():
                     st.session_state.featured_data = featured
                     st.session_state.source_name = uploaded.name
                     st.session_state.dataset_mode = "Uploaded dataset"
-                    st.session_state.pop("anomalies", None)
+                    # Clear all dataset-derived anomaly outputs after each upload.
+                    for result_key in (
+                        "anomalies", "anomaly_features", "anomaly_regime_metadata",
+                        "anomaly_source_name", "anomaly_comparison",
+                        "anomaly_comparison_summary", "anomaly_comparison_metadata",
+                    ):
+                        st.session_state.pop(result_key, None)
                 st.success(f"Predictions generated for {len(predictions)} engines. The dashboard is now using this uploaded dataset.")
             except Exception as exc:
                 st.error(f"Prediction failed: {exc}")
@@ -325,8 +331,7 @@ def main():
         flagged = anomalies[anomalies["anomaly"]].copy()
         count = len(flagged)
         if count == 0:
-            st.success("No observations were flagged by Isolation Forest for this dataset.")
-            return
+            st.success("No observations were flagged by Isolation Forest for this dataset. You can still run the held-out detector comparison below.")
 
         # Percentiles are calculated against every row, not only flagged rows.
         anomalies["score_percentile"] = anomalies["anomaly_score"].rank(pct=True) * 100
