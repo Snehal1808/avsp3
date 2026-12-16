@@ -441,11 +441,16 @@ def main():
             value=0.05, step=0.01, key="fault_benchmark_contamination",
             help="Threshold setting for both unsupervised detectors; it is not an assumed real fault prevalence."
         )
+        benchmark_severity = st.selectbox(
+            "Synthetic fault severity", ["Mild", "Moderate", "Severe"],
+            index=2, key="fault_benchmark_severity",
+            help="Controls the injected bias and drift magnitude. Stuck-sensor faults remain constant-value perturbations."
+        )
         if st.button("Run controlled fault-injection benchmark", key="run_fault_benchmark"):
             try:
                 with st.spinner("Injecting held-out sensor faults and evaluating detectors..."):
                     benchmark_rows, benchmark_metrics, benchmark_metadata = run_fault_injection_benchmark(
-                        featured, contamination=benchmark_contamination
+                        featured, contamination=benchmark_contamination, severity=benchmark_severity
                     )
                 st.session_state.fault_benchmark_rows = benchmark_rows
                 st.session_state.fault_benchmark_metrics = benchmark_metrics
@@ -463,6 +468,7 @@ def main():
                 f"across {benchmark_metadata.get('injected_engines', 0)} engines."
             )
             st.caption(
+                f"Severity: {benchmark_metadata.get('severity', 'Unknown')}. "
                 f"Fault types: {benchmark_metadata.get('fault_type_counts', {})}. "
                 f"Split: {benchmark_metadata.get('split', '')}."
             )
@@ -479,6 +485,47 @@ def main():
                 use_container_width=True, hide_index=True
             )
             st.caption("Ground truth covers only the injected intervals. Rolling features can carry fault effects into nearby cycles, so this is a controlled benchmark rather than a complete physical-fault simulation.")
+
+            fault_type_metrics = pd.DataFrame(benchmark_metadata.get("fault_type_metrics", []))
+            if not fault_type_metrics.empty:
+                st.markdown("##### Detection performance by injected fault type")
+                st.dataframe(
+                    fault_type_metrics.rename(columns={
+                        "detector": "Detector", "fault_type": "Fault type",
+                        "precision": "Precision", "recall": "Recall", "f1_score": "F1-score",
+                        "false_positive_rate": "False-positive rate"
+                    }).style.format({
+                        "Precision": "{:.1%}", "Recall": "{:.1%}",
+                        "F1-score": "{:.1%}", "False-positive rate": "{:.1%}"
+                    }),
+                    use_container_width=True, hide_index=True
+                )
+                fig_fault = px.bar(
+                    fault_type_metrics, x="fault_type", y="f1_score", color="detector",
+                    barmode="group", title="F1-score by synthetic fault type"
+                )
+                fig_fault.update_layout(
+                    template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)", yaxis_tickformat=".0%"
+                )
+                st.plotly_chart(fig_fault, use_container_width=True)
+
+            threshold_rows = pd.DataFrame(benchmark_metadata.get("threshold_sweep", []))
+            if not threshold_rows.empty:
+                st.markdown("##### Threshold sensitivity (labelled-set diagnostic)")
+                fig_threshold = px.line(
+                    threshold_rows, x="recall", y="precision", color="detector",
+                    hover_data=["threshold", "f1_score"],
+                    title="Precision–recall trade-off across score thresholds"
+                )
+                fig_threshold.update_layout(
+                    template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)", xaxis_tickformat=".0%",
+                    yaxis_tickformat=".0%"
+                )
+                st.plotly_chart(fig_threshold, use_container_width=True)
+                st.caption(benchmark_metadata.get("threshold_warning", ""))
+
             benchmark_rows = st.session_state.fault_benchmark_rows
             st.download_button(
                 "Download labelled fault-benchmark results",
