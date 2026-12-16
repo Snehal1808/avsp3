@@ -11,6 +11,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import RobustScaler
 
 from preprocessing import (
     SENSOR_COLUMNS,
@@ -85,9 +86,12 @@ def fit_anomaly_model(featured):
     X = featured[cols].replace([np.inf, -np.inf], np.nan).fillna(0)
     if len(X) < 20:
         raise ValueError("At least 20 telemetry rows are required for anomaly detection.")
-    detector = IsolationForest(n_estimators=150, contamination=0.03, random_state=42)
-    labels = detector.fit_predict(X)
-    scores = -detector.score_samples(X)
+    # Robust scaling reduces domination by sensors with larger numeric ranges.
+    scaler = RobustScaler()
+    X_scaled = scaler.fit_transform(X)
+    detector = IsolationForest(n_estimators=200, contamination=0.03, random_state=42)
+    labels = detector.fit_predict(X_scaled)
+    scores = -detector.score_samples(X_scaled)
     result = featured[["engine_id", "cycle"] + SENSOR_COLUMNS].copy()
     result["anomaly"] = labels == -1
     result["anomaly_score"] = scores
@@ -340,14 +344,13 @@ def main():
             st.success("No observations were flagged by Isolation Forest for this dataset.")
             return
 
-        # Severity is a relative ranking within this uploaded dataset, not a physical fault grade.
-        q98 = float(anomalies["anomaly_score"].quantile(0.98))
-        q99 = float(anomalies["anomaly_score"].quantile(0.99))
+        # Percentiles are calculated against every row, not only flagged rows.
+        anomalies["score_percentile"] = anomalies["anomaly_score"].rank(pct=True) * 100
+        flagged = anomalies[anomalies["anomaly"]].copy()
         flagged["severity"] = np.select(
-            [flagged["anomaly_score"] >= q99, flagged["anomaly_score"] >= q98],
+            [flagged["score_percentile"] >= 99.5, flagged["score_percentile"] >= 98.5],
             ["High", "Medium"], default="Low"
         )
-        flagged["score_percentile"] = flagged["anomaly_score"].rank(pct=True) * 100
         anomalies = anomalies.merge(
             flagged[["engine_id", "cycle", "severity", "score_percentile"]],
             on=["engine_id", "cycle"], how="left"
@@ -364,12 +367,6 @@ def main():
         fleet["flagged_rate"] = fleet["flagged_observations"] / fleet["observations"]
         first_flags = flagged.groupby("engine_id")["cycle"].min().rename("first_flagged_cycle")
         fleet = fleet.merge(first_flags, on="engine_id", how="left")
-        active_predictions = st.session_state.get("predictions")
-        if active_predictions is not None and "predicted_RUL" in active_predictions.columns:
-            fleet = fleet.merge(
-                active_predictions[["engine_id", "predicted_RUL"]].drop_duplicates("engine_id"),
-                on="engine_id", how="left"
-            )
         fleet = fleet.sort_values(["flagged_observations", "max_anomaly_score"], ascending=False)
 
         c1, c2, c3, c4 = st.columns(4)
@@ -388,15 +385,11 @@ def main():
 
         st.markdown("#### Fleet-wide anomaly ranking")
         fleet_columns = ["engine_id", "flagged_observations", "flagged_rate", "first_flagged_cycle", "max_anomaly_score", "mean_anomaly_score"]
-        if "predicted_RUL" in fleet.columns:
-            fleet_columns.append("predicted_RUL")
-            st.caption("Predicted RUL is shown as contextual model output only. Its model was trained on FD004; uploads from other subsets, such as FD002, are out-of-distribution and are not validated by this estimate.")
         st.dataframe(
             fleet[fleet_columns].rename(columns={
                 "engine_id": "Engine", "flagged_observations": "Flagged cycles",
                 "flagged_rate": "Flagged rate", "first_flagged_cycle": "First flagged cycle",
-                "max_anomaly_score": "Maximum score", "mean_anomaly_score": "Mean score",
-                "predicted_RUL": "Predicted RUL (cycles)"
+                "max_anomaly_score": "Maximum score", "mean_anomaly_score": "Mean score"
             }).style.format({"Flagged rate": "{:.1%}", "Maximum score": "{:.4f}", "Mean score": "{:.4f}"}),
             use_container_width=True, hide_index=True
         )
@@ -434,9 +427,13 @@ def main():
                 scale = spread / 1.349 if pd.notna(spread) and spread > 1e-9 else values.std()
                 if pd.isna(scale) or scale <= 1e-9:
                     continue
-                deviations.append((flagged_features[feature] - median).abs() / scale)
+                # Avoid huge ratios for near-constant engineered features and cap
+                # individual contributions so one feature cannot swamp the chart.
+                scale_floor = max(abs(float(median)) * 0.01, 1e-6)
+                safe_scale = max(float(scale), scale_floor)
+                deviations.append(((flagged_features[feature] - median).abs() / safe_scale).clip(upper=10))
             if deviations:
-                sensor_scores[sensor] = pd.concat(deviations, axis=1).max(axis=1).mean()
+                sensor_scores[sensor] = pd.concat(deviations, axis=1).mean(axis=1).mean()
         if sensor_scores:
             sensor_rank = pd.DataFrame(
                 [{"sensor": key, "mean_robust_deviation": value} for key, value in sensor_scores.items()]
