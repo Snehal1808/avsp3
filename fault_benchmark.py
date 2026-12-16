@@ -131,7 +131,10 @@ def run_fault_injection_benchmark(
         (col.endswith("_roll_mean") or col.endswith("_roll_std") or col.endswith("_diff"))
     ]
     train_matrix = baseline_train[robust_feature_cols].replace([np.inf, -np.inf], np.nan)
-    test_matrix = featured.loc[comparison.index, robust_feature_cols].replace([np.inf, -np.inf], np.nan)
+    test_matrix = comparison[["engine_id", "cycle"]].merge(
+        featured[["engine_id", "cycle"] + robust_feature_cols],
+        on=["engine_id", "cycle"], how="left", validate="one_to_one"
+    )[robust_feature_cols].replace([np.inf, -np.inf], np.nan)
     centers = train_matrix.median()
     scales = (train_matrix.quantile(0.75) - train_matrix.quantile(0.25)) / 1.349
     fallback_scales = train_matrix.std()
