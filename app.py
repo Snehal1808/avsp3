@@ -351,12 +351,8 @@ def main():
             [flagged["score_percentile"] >= 99.5, flagged["score_percentile"] >= 98.5],
             ["High", "Medium"], default="Low"
         )
-        anomalies = anomalies.merge(
-            flagged[["engine_id", "cycle", "severity", "score_percentile"]],
-            on=["engine_id", "cycle"], how="left"
-        )
-        flagged = anomalies[anomalies["anomaly"]].copy()
-
+        # Keep severity and percentile on the flagged-observation frame only.
+        # Merging these columns back would create score_percentile_x/y duplicates.
         # Fleet-level summary and optional RUL context for the final observation of each engine.
         fleet = anomalies.groupby("engine_id").agg(
             observations=("cycle", "size"),
