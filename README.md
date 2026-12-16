@@ -54,6 +54,43 @@ filesystems can be reset during restarts or redeploys; SQLite on Streamlit
 Community Cloud is not durable history storage. Use managed PostgreSQL for
 reliable multi-user persistence.
 
+
+## Independent FD004 RUL evaluation
+
+To evaluate the bundled model on the official held-out FD004 test split, obtain
+`test_FD004.txt` and `RUL_FD004.txt` from the NASA C-MAPSS dataset archive.
+Keep the files locally (they are not committed to this repository) in a
+`data/` directory:
+
+    data/
+      test_FD004.txt
+      RUL_FD004.txt
+
+Install the project dependencies, then run:
+
+    python evaluate_rul.py
+
+Optional custom paths:
+
+    python evaluate_rul.py --test path/to/test_FD004.txt --rul path/to/RUL_FD004.txt
+
+The script evaluates the existing `models/fd004_rul_model.joblib` artifact
+without retraining it. It checks that the test engine IDs align with the
+official target-file order and writes per-engine predictions plus a JSON
+metrics report to `evaluation_results/`.
+
+Two metric sets are reported:
+- **Capped-target metrics:** true RUL is capped at the model's stored RUL cap
+  (125 cycles by default), matching the model's training target.
+- **Raw official-target metrics:** predictions are compared with the uncapped
+  official test RUL values. These can be substantially worse for engines whose
+  true RUL exceeds the model cap; this is an important limitation, not a bug
+  in the evaluator.
+
+Do not report the existing validation metrics in `training_report.json` as
+official FD004 test results. Report the new test metrics only after running
+this script with the matching official test and RUL files.
+
 ## Tests
     pip install -r requirements-dev.txt
     pytest -q
