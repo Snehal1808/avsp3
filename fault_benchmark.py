@@ -117,9 +117,35 @@ def run_fault_injection_benchmark(
     )
     comparison["ground_truth_fault"] = comparison["ground_truth_fault"].fillna(False).astype(bool)
 
+    # Robust sensor-deviation baseline. Fit robust centers/scales only on
+    # earlier cycles, then score later cycles using rolling mean/std/diff.
+    train_parts = []
+    for _, group in featured.groupby("engine_id", sort=True):
+        ordered = group.sort_values("cycle")
+        split = int(np.floor(len(ordered) * train_fraction))
+        train_parts.append(ordered.iloc[:split])
+    baseline_train = pd.concat(train_parts, ignore_index=True)
+    robust_feature_cols = [
+        col for col in featured.columns
+        if col.startswith("sensor_") and
+        (col.endswith("_roll_mean") or col.endswith("_roll_std") or col.endswith("_diff"))
+    ]
+    train_matrix = baseline_train[robust_feature_cols].replace([np.inf, -np.inf], np.nan)
+    test_matrix = featured.loc[comparison.index, robust_feature_cols].replace([np.inf, -np.inf], np.nan)
+    centers = train_matrix.median()
+    scales = (train_matrix.quantile(0.75) - train_matrix.quantile(0.25)) / 1.349
+    fallback_scales = train_matrix.std()
+    scales = scales.where(scales > 1e-8, fallback_scales).fillna(1.0).clip(lower=1e-6)
+    robust_train_scores = ((train_matrix.fillna(centers) - centers).abs() / scales).max(axis=1)
+    robust_test_scores = ((test_matrix.fillna(centers) - centers).abs() / scales).max(axis=1)
+    robust_threshold = float(robust_train_scores.quantile(1 - contamination))
+    comparison["robust_sensor_score"] = robust_test_scores.to_numpy(dtype=float)
+    comparison["robust_sensor_flag"] = comparison["robust_sensor_score"] >= robust_threshold
+
     detector_columns = [
         ("Global Isolation Forest", "global_flag", "global_score"),
         ("Condition-aware Isolation Forest", "condition_aware_flag", "condition_aware_score"),
+        ("Robust Sensor Deviation", "robust_sensor_flag", "robust_sensor_score"),
     ]
     metric_rows = []
     type_metric_rows = []
