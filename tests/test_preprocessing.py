@@ -75,3 +75,27 @@ def test_condition_aware_anomaly_detection_returns_regimes_and_finite_scores():
     assert feature_cols
     assert metadata["n_regimes"] == 2
     assert all(item["detector"] == "regime-specific" for item in metadata["regimes"])
+
+
+
+def test_anomaly_model_comparison_uses_temporal_holdout_and_returns_both_detectors():
+    from preprocessing import evaluate_anomaly_models
+
+    rows = []
+    for engine in range(1, 5):
+        for cycle in range(1, 61):
+            mode = 0.0 if engine <= 2 else 1.0
+            row = [engine, cycle, mode + cycle * 0.001, mode * 0.5, 100.0 + mode]
+            row += [float(cycle + sensor * 0.1 + mode * sensor) for sensor in range(1, 22)]
+            rows.append(row)
+    featured = engineer_features(pd.DataFrame(rows, columns=RAW_COLUMNS))
+    comparison, summary, metadata = evaluate_anomaly_models(featured, contamination=0.03)
+
+    assert len(comparison) > 0
+    assert set(summary["model"]) == {"Global Isolation Forest", "Condition-aware Isolation Forest"}
+    assert metadata["train_observations"] + metadata["test_observations"] == len(featured)
+    assert (comparison["cycle"] > 0).all()
+    assert comparison["global_score"].notna().all()
+    assert comparison["condition_aware_score"].notna().all()
+    assert comparison["global_flag"].dtype == bool
+    assert comparison["condition_aware_flag"].dtype == bool
