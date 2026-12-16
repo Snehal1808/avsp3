@@ -435,11 +435,11 @@ def main():
             )
 
         st.markdown("#### Controlled synthetic fault-injection benchmark")
-        st.caption("This experiment injects known bias, drift and stuck-sensor faults into held-out cycles only. Metrics measure recovery of these simulated perturbations, not real aircraft failures.")
+        st.caption("This experiment injects known bias, drift and stuck-sensor faults into held-out cycles only. It compares two Isolation Forest detectors with a robust sensor-deviation baseline. Metrics measure recovery of these simulated perturbations, not real aircraft failures.")
         benchmark_contamination = st.slider(
             "Fault benchmark contamination", min_value=0.01, max_value=0.15,
             value=0.05, step=0.01, key="fault_benchmark_contamination",
-            help="Threshold setting for both unsupervised detectors; it is not an assumed real fault prevalence."
+            help="Threshold setting for the two Isolation Forest detectors and robust baseline; it is not an assumed real fault prevalence."
         )
         benchmark_severity = st.selectbox(
             "Synthetic fault severity", ["Mild", "Moderate", "Severe"],
@@ -484,7 +484,7 @@ def main():
                 }),
                 use_container_width=True, hide_index=True
             )
-            st.caption("Ground truth covers only the injected intervals. Rolling features can carry fault effects into nearby cycles, so this is a controlled benchmark rather than a complete physical-fault simulation.")
+            st.caption("Ground truth covers only the injected intervals. Rolling features can carry fault effects into nearby cycles. The robust baseline is fitted on earlier cycles only; this remains a controlled synthetic benchmark, not proof of real aircraft fault-detection performance.")
 
             fault_type_metrics = pd.DataFrame(benchmark_metadata.get("fault_type_metrics", []))
             if not fault_type_metrics.empty:
