@@ -86,12 +86,21 @@ def _validated_values(
     health_status: str,
     sensor_snapshot: dict[str, Any] | None,
 ) -> tuple[int, int, float, str, str]:
-    engine_id = int(engine_id)
-    cycle = int(cycle)
+    def positive_integer(value: Any, field_name: str) -> int:
+        if isinstance(value, bool):
+            raise ValueError(f"{field_name} must be a positive integer.")
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{field_name} must be a positive integer.") from exc
+        if not math.isfinite(numeric) or numeric <= 0 or not numeric.is_integer():
+            raise ValueError(f"{field_name} must be a positive integer.")
+        return int(numeric)
+
+    engine_id = positive_integer(engine_id, "engine_id")
+    cycle = positive_integer(cycle, "cycle")
     predicted_rul = float(predicted_rul)
     health_status = str(health_status)
-    if engine_id <= 0 or cycle <= 0:
-        raise ValueError("engine_id and cycle must be positive integers.")
     if not math.isfinite(predicted_rul) or predicted_rul < 0:
         raise ValueError("predicted_rul must be a finite, non-negative number.")
     if health_status not in {"Healthy", "Warning", "Critical"}:
