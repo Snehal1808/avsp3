@@ -22,9 +22,12 @@ def test_fault_injection_benchmark_labels_only_held_out_rows_and_returns_metrics
         synthetic_telemetry(), contamination=0.05, train_fraction=0.70, random_state=11
     )
 
-    assert set(metrics["detector"]) == {
-        "Global Isolation Forest", "Condition-aware Isolation Forest"
+    expected_detectors = {
+        "Global Isolation Forest",
+        "Condition-aware Isolation Forest",
+        "Robust Sensor Deviation",
     }
+    assert set(metrics["detector"]) == expected_detectors
     assert comparison["ground_truth_fault"].dtype == bool
     assert comparison.loc[comparison.ground_truth_fault, "injected_fault_type"].isin(
         ["Bias", "Drift", "Stuck"]
