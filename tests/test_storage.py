@@ -26,3 +26,15 @@ def test_invalid_observations_rejected(tmp_path, monkeypatch, rul, status):
     storage.init_db()
     with pytest.raises((ValueError, TypeError)):
         storage.save_observation(1, 1, rul, status)
+
+
+
+@pytest.mark.parametrize(
+    "engine_id,cycle",
+    [(1.5, 1), (1, 2.7), (0, 1), (1, -2), (True, 1), (1, False)],
+)
+def test_fractional_or_invalid_identifiers_rejected(tmp_path, monkeypatch, engine_id, cycle):
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "history.db")
+    storage.init_db()
+    with pytest.raises(ValueError, match="positive integer"):
+        storage.save_observation(engine_id, cycle, 30.0, "Warning")
